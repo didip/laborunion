@@ -35,7 +35,7 @@ What it does not try to be:
 
 * **It is not Erlang.** Go cannot load new code into a running program or kill a goroutine from outside. The worker function you swap in must already be compiled into the binary. A worker function that ignores its context cannot be stopped; the pool can only cancel that context and report the worker as overdue.
 
-* **It is not the fastest pool.** Correctness comes first: tasks pass through one lock. Measured against a bare channel, that costs about half a microsecond per task without batching and about 0.1 to 0.2 microseconds with it. See [Performance](#performance). That is nothing next to a network call and too much for tiny CPU-only tasks.
+* **It is not the fastest pool.** Correctness comes first: tasks pass through one lock. Measured against a bare channel, that costs 0.3 to 0.6 microseconds per task without batching and 0.1 to 0.2 microseconds with it. See [Performance](#performance). That is nothing next to a network call and too much for tiny CPU-only tasks.
 
 * **It is not needed for fixed workloads.** If the concurrency is known up front and never changes, a channel or `errgroup` is simpler.
 
@@ -900,31 +900,31 @@ Worker function that does nothing:
 
 | Workers | Pool, batch size 1 | Pool, batch size 16 | Pool, batch size 128 | Bare channel |
 |---|---|---|---|---|
-| 1 | 696 | 197 | 141 | 73 |
-| 4 | 693 | 167 | 140 | 39 |
-| 16 | 532 | 229 | 217 | 30 |
+| 1 | 631 | 191 | 145 | 76 |
+| 4 | 532 | 163 | 140 | 40 |
+| 16 | 327 | 226 | 172 | 30 |
 
 Worker function that hashes 1 KB with SHA-256 per task, 16 workers:
 
 | Pool, batch size 1 | Pool, batch size 16 | Bare channel |
 |---|---|---|
-| 1200 | 226 | 334 |
+| 849 | 232 | 332 |
 
 Other operations:
 
 | Operation | Nanoseconds |
 |---|---|
-| `TrySubmit` | 17 |
+| `TrySubmit` | 16 |
 | `Live.Get`, 16 parallel readers | under 1 |
-| `Apply` on a running pool | 77 |
+| `Apply` on a running pool | 93 |
 
 What the numbers say:
 
-* With a batch size of 1, the pool costs roughly half a microsecond more per task than a bare channel.
+* With a batch size of 1, the pool costs 0.3 to 0.6 microseconds more per task than a bare channel. More workers bring it down.
 
 * Batching removes most of that. With a batch size of 16 or more the cost is 0.1 to 0.2 microseconds per task.
 
-* With real work in the task and a batch size of 16, the pool was faster than the bare channel in this run. With a batch size of 1 it was about 3.6 times slower.
+* With real work in the task and a batch size of 16, the pool was faster than the bare channel in this run. With a batch size of 1 it was about 2.6 times slower.
 
 * The pool allocates once per batch, for the slice handed to the worker function.
 

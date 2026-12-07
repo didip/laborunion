@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 type testConfig struct {
@@ -124,41 +125,46 @@ func Test_LiveRejectedConfigChangesNothing(t *testing.T) {
 }
 
 func Test_BindAdaptsRunningPool(t *testing.T) {
-	var started, stopped, processed atomic.Int64
+	synctest.Test(t, func(t *testing.T) {
+		var started, stopped, processed atomic.Int64
 
-	p := newPool(t, countingWorker(&processed))
-	p.OnWorkerStart(func() { started.Add(1) })
-	p.OnWorkerStop(func() { stopped.Add(1) })
+		p := newPool(t, countingWorker(&processed))
+		p.OnWorkerStart(func() { started.Add(1) })
+		p.OnWorkerStop(func() { stopped.Add(1) })
 
-	l := NewLive(testConfig{Workers: 2, BatchSize: 1})
-	if err := Bind(l, p, testSettings); err != nil {
-		t.Fatalf("Failed to bind: %v", err)
-	}
-	if !eventually(func() bool { return started.Load() == 1 }) {
-		t.Fatalf("Expected 1 more worker to start on bind. Got: %v", started.Load())
-	}
+		l := NewLive(testConfig{Workers: 2, BatchSize: 1})
+		if err := Bind(l, p, testSettings); err != nil {
+			t.Fatalf("Failed to bind: %v", err)
+		}
+		synctest.Wait()
+		if started.Load() != 1 {
+			t.Fatalf("Expected 1 more worker to start on bind. Got: %v", started.Load())
+		}
 
-	l.Set(testConfig{Workers: 6, BatchSize: 3})
-	if !eventually(func() bool { return started.Load() == 5 }) {
-		t.Fatalf("Expected 5 more workers after growing. Got: %v", started.Load())
-	}
-	if p.Settings().BatchSize != 3 {
-		t.Fatalf("Expected batch size 3. Got: %v", p.Settings().BatchSize)
-	}
+		l.Set(testConfig{Workers: 6, BatchSize: 3})
+		synctest.Wait()
+		if started.Load() != 5 {
+			t.Fatalf("Expected 5 more workers after growing. Got: %v", started.Load())
+		}
+		if p.Settings().BatchSize != 3 {
+			t.Fatalf("Expected batch size 3. Got: %v", p.Settings().BatchSize)
+		}
 
-	l.Set(testConfig{Workers: 1, BatchSize: 3})
-	if !eventually(func() bool { return stopped.Load() == 5 }) {
-		t.Fatalf("Expected 5 workers to stop after shrinking. Got: %v", stopped.Load())
-	}
+		l.Set(testConfig{Workers: 1, BatchSize: 3})
+		synctest.Wait()
+		if stopped.Load() != 5 {
+			t.Fatalf("Expected 5 workers to stop after shrinking. Got: %v", stopped.Load())
+		}
 
-	for i := range 10 {
-		p.Submit(t.Context(), i)
-	}
-	p.Wait(t.Context())
+		for i := range 10 {
+			p.Submit(t.Context(), i)
+		}
+		p.Wait(t.Context())
 
-	if processed.Load() != 10 {
-		t.Fatalf("Expected 10 tasks to be processed. Got: %v", processed.Load())
-	}
+		if processed.Load() != 10 {
+			t.Fatalf("Expected 10 tasks to be processed. Got: %v", processed.Load())
+		}
+	})
 }
 
 func Test_WorkerReadsLiveConfig(t *testing.T) {

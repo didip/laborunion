@@ -5,13 +5,12 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-const testTimeout = 5 * time.Second
-
 func eventually(cond func() bool) bool {
-	deadline := time.Now().Add(testTimeout)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
@@ -43,15 +42,7 @@ func newIdlePool[T any](t *testing.T, worker func(context.Context, []T) error) *
 
 	p := newPool(t, worker)
 	p.SetWorkers(0)
-
-	idle := func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.live == 0
-	}
-	if !eventually(idle) {
-		t.Fatalf("Pool never became idle")
-	}
+	synctest.Wait()
 
 	return p
 }

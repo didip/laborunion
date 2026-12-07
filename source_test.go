@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -50,128 +51,143 @@ func Test_SourceInvalidArgumentsAreRejected(t *testing.T) {
 }
 
 func Test_WatchFileSource(t *testing.T) {
-	var reported atomic.Int64
+	synctest.Test(t, func(t *testing.T) {
+		var reported atomic.Int64
 
-	path := filepath.Join(t.TempDir(), "workers")
-	os.WriteFile(path, []byte("2"), 0o644)
+		path := filepath.Join(t.TempDir(), "workers")
+		os.WriteFile(path, []byte("2"), 0o644)
 
-	p := newPool(t, noopWorker)
+		p := newPool(t, noopWorker)
 
-	l := NewLive(1)
-	l.OnError(func(err error) { reported.Add(1) })
+		l := NewLive(1)
+		l.OnError(func(err error) { reported.Add(1) })
 
-	if err := Bind(l, p, workersSettings); err != nil {
-		t.Fatalf("Failed to bind: %v", err)
-	}
+		if err := Bind(l, p, workersSettings); err != nil {
+			t.Fatalf("Failed to bind: %v", err)
+		}
 
-	src, err := NewFileSource(path, decodeInt, 2*time.Millisecond)
-	if err != nil {
-		t.Fatalf("Failed to create file source: %v", err)
-	}
+		src, err := NewFileSource(path, decodeInt, time.Second)
+		if err != nil {
+			t.Fatalf("Failed to create file source: %v", err)
+		}
 
-	go l.Watch(t.Context(), src)
+		go l.Watch(t.Context(), src)
+		synctest.Wait()
 
-	if !eventually(func() bool { return p.Settings().Workers == 2 }) {
-		t.Fatalf("Expected 2 workers from the initial file. Got: %v", p.Settings().Workers)
-	}
+		if p.Settings().Workers != 2 {
+			t.Fatalf("Expected 2 workers from the initial file. Got: %v", p.Settings().Workers)
+		}
 
-	os.WriteFile(path, []byte("4"), 0o644)
-	if !eventually(func() bool { return p.Settings().Workers == 4 }) {
-		t.Fatalf("Expected 4 workers after the file changed. Got: %v", p.Settings().Workers)
-	}
+		rewrite := func(content string) {
+			os.WriteFile(path, []byte(content), 0o644)
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
 
-	before := reported.Load()
-	os.WriteFile(path, []byte("not a number"), 0o644)
-	if !eventually(func() bool { return reported.Load() > before }) {
-		t.Fatalf("Expected a decode error to be reported")
-	}
-	if l.Get() != 4 || p.Settings().Workers != 4 {
-		t.Fatalf("Expected config and pool to stay at 4. Got: %v and %v", l.Get(), p.Settings().Workers)
-	}
+		rewrite("4")
+		if p.Settings().Workers != 4 {
+			t.Fatalf("Expected 4 workers after the file changed. Got: %v", p.Settings().Workers)
+		}
 
-	before = reported.Load()
-	os.WriteFile(path, []byte("-1"), 0o644)
-	if !eventually(func() bool { return reported.Load() > before }) {
-		t.Fatalf("Expected a rejected config to be reported")
-	}
-	if l.Get() != 4 || p.Settings().Workers != 4 {
-		t.Fatalf("Expected config and pool to stay at 4. Got: %v and %v", l.Get(), p.Settings().Workers)
-	}
+		rewrite("not a number")
+		if reported.Load() != 1 {
+			t.Fatalf("Expected a decode error to be reported once. Got: %v", reported.Load())
+		}
+		if l.Get() != 4 || p.Settings().Workers != 4 {
+			t.Fatalf("Expected config and pool to stay at 4. Got: %v and %v", l.Get(), p.Settings().Workers)
+		}
 
-	os.WriteFile(path, []byte("3"), 0o644)
-	if !eventually(func() bool { return p.Settings().Workers == 3 }) {
-		t.Fatalf("Expected 3 workers after the file was fixed. Got: %v", p.Settings().Workers)
-	}
+		rewrite("-1")
+		if reported.Load() != 2 {
+			t.Fatalf("Expected a rejected config to be reported once. Got: %v", reported.Load())
+		}
+		if l.Get() != 4 || p.Settings().Workers != 4 {
+			t.Fatalf("Expected config and pool to stay at 4. Got: %v and %v", l.Get(), p.Settings().Workers)
+		}
+
+		rewrite("3")
+		if p.Settings().Workers != 3 {
+			t.Fatalf("Expected 3 workers after the file was fixed. Got: %v", p.Settings().Workers)
+		}
+	})
 }
 
 func Test_WatchReportsRepeatedErrorOnce(t *testing.T) {
-	var reported, polls atomic.Int64
-	var failing atomic.Bool
-	failing.Store(true)
+	synctest.Test(t, func(t *testing.T) {
+		var reported, polls atomic.Int64
+		var failing atomic.Bool
+		failing.Store(true)
 
-	fetch := func(ctx context.Context) ([]byte, error) {
-		n := polls.Add(1)
-		if failing.Load() {
-			return nil, fmt.Errorf("config store is down")
+		fetch := func(ctx context.Context) ([]byte, error) {
+			n := polls.Add(1)
+			if failing.Load() {
+				return nil, fmt.Errorf("config store is down")
+			}
+			return []byte(strconv.FormatInt(n, 10)), nil
 		}
-		return []byte(strconv.FormatInt(n, 10)), nil
-	}
 
-	src, err := NewPollSource(fetch, decodeInt, time.Millisecond)
-	if err != nil {
-		t.Fatalf("Failed to create poll source: %v", err)
-	}
+		src, err := NewPollSource(fetch, decodeInt, time.Second)
+		if err != nil {
+			t.Fatalf("Failed to create poll source: %v", err)
+		}
 
-	l := NewLive(0)
-	l.OnError(func(err error) { reported.Add(1) })
+		l := NewLive(0)
+		l.OnError(func(err error) { reported.Add(1) })
 
-	go l.Watch(t.Context(), src)
+		go l.Watch(t.Context(), src)
 
-	if !eventually(func() bool { return polls.Load() >= 10 }) {
-		t.Fatalf("Source was never polled 10 times")
-	}
-	if reported.Load() != 1 {
-		t.Fatalf("Expected the repeated error to be reported once. Got: %v", reported.Load())
-	}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
 
-	failing.Store(false)
-	if !eventually(func() bool { return l.Get() != 0 }) {
-		t.Fatalf("Expected a config to be applied once the source recovered")
-	}
+		if polls.Load() != 11 {
+			t.Fatalf("Expected 11 polls in 10 seconds. Got: %v", polls.Load())
+		}
+		if reported.Load() != 1 {
+			t.Fatalf("Expected the repeated error to be reported once. Got: %v", reported.Load())
+		}
 
-	failing.Store(true)
-	if !eventually(func() bool { return reported.Load() == 2 }) {
-		t.Fatalf("Expected the error to be reported again after a config was applied. Got: %v", reported.Load())
-	}
+		failing.Store(false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		if l.Get() == 0 {
+			t.Fatalf("Expected a config to be applied once the source recovered")
+		}
+
+		failing.Store(true)
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		if reported.Load() != 2 {
+			t.Fatalf("Expected the error to be reported again after a config was applied. Got: %v", reported.Load())
+		}
+	})
 }
 
 func Test_WatchReturnsWhenContextEnds(t *testing.T) {
-	l := NewLive(1)
+	synctest.Test(t, func(t *testing.T) {
+		l := NewLive(1)
 
-	src, err := NewPollSource(
-		func(ctx context.Context) ([]byte, error) { return []byte("1"), nil },
-		decodeInt,
-		time.Millisecond,
-	)
-	if err != nil {
-		t.Fatalf("Failed to create poll source: %v", err)
-	}
+		src, err := NewPollSource(
+			func(ctx context.Context) ([]byte, error) { return []byte("1"), nil },
+			decodeInt,
+			time.Second,
+		)
+		if err != nil {
+			t.Fatalf("Failed to create poll source: %v", err)
+		}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	result := make(chan error, 1)
-	go func() {
-		result <- l.Watch(ctx, src)
-	}()
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			result <- l.Watch(ctx, src)
+		}()
+		synctest.Wait()
 
-	time.Sleep(10 * time.Millisecond)
-	cancel()
+		cancel()
 
-	select {
-	case err := <-result:
-		if err != context.Canceled {
+		if err := <-result; err != context.Canceled {
 			t.Fatalf("Expected context.Canceled from Watch. Got: %v", err)
 		}
-	case <-time.After(testTimeout):
-		t.Fatalf("Watch did not return after its context ended")
-	}
+	})
 }

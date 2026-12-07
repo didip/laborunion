@@ -415,7 +415,7 @@ func ExamplePool_Shutdown() {
 	// context deadline exceeded
 }
 
-func ExamplePool_Queued() {
+func ExamplePool_Stats() {
 	pool, _ := laborunion.New(func(ctx context.Context, tasks []int) error {
 		return nil
 	})
@@ -425,17 +425,20 @@ func ExamplePool_Queued() {
 	for i := range 3 {
 		pool.Submit(context.Background(), i)
 	}
-	fmt.Println(pool.Queued(), pool.InFlight(), pool.Settings().Workers)
+	stats := pool.Stats()
+	fmt.Println(stats.Submitted, stats.Queued, stats.Succeeded)
 
 	pool.SetWorkers(1)
 	pool.Wait(context.Background())
-	fmt.Println(pool.Queued(), pool.InFlight(), pool.Settings().Workers)
+
+	stats = pool.Stats()
+	fmt.Println(stats.Submitted, stats.Queued, stats.Succeeded)
 
 	pool.Shutdown(context.Background())
 
 	// Output:
-	// 3 0 0
-	// 0 0 1
+	// 3 3 0
+	// 3 0 3
 }
 
 func Example_errors() {

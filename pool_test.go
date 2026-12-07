@@ -86,25 +86,40 @@ func Test_WaitLeavesPoolUsable(t *testing.T) {
 	})
 }
 
-func Test_QueuedAndInFlight(t *testing.T) {
+func Test_Stats(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 
 		p := newPool(t, func(ctx context.Context, batch []int) error {
 			<-release
+			if batch[0] == 1 {
+				return fmt.Errorf("always failing")
+			}
+			if batch[0] == 2 {
+				panic("boom")
+			}
 			return nil
 		})
-		defer close(release)
-
 		p.SetQueueSize(10)
+		p.SetRetries(1)
+		p.SetRetryBackoff(0)
 
 		for i := range 4 {
 			p.Submit(t.Context(), i)
 		}
 		synctest.Wait()
 
-		if p.InFlight() != 1 || p.Queued() != 3 {
-			t.Fatalf("Expected 1 in flight and 3 queued. Got: %v in flight, %v queued", p.InFlight(), p.Queued())
+		want := Stats{Submitted: 4, Queued: 3, InFlight: 1, Workers: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+
+		close(release)
+		p.Wait(t.Context())
+
+		want = Stats{Submitted: 4, Succeeded: 2, Failed: 2, Retries: 2, Panics: 2, Workers: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
 		}
 	})
 }
@@ -774,6 +789,11 @@ func Test_ShutdownWithoutWorkersAbortsQueue(t *testing.T) {
 		if aborted.Load() != 3 {
 			t.Fatalf("Expected 3 queued tasks to be reported with ErrAborted. Got: %v", aborted.Load())
 		}
+
+		want := Stats{Submitted: 3, Failed: 3, Aborted: 3}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
 	})
 }
 
@@ -882,5 +902,10 @@ func Test_StressEveryAcceptedTaskHasOneOutcome(t *testing.T) {
 	}
 	if emptyBatches.Load() != 0 {
 		t.Fatalf("Worker was called %v times with an empty batch", emptyBatches.Load())
+	}
+
+	stats := p.Stats()
+	if stats.Submitted != accepted.Load() || stats.Succeeded+stats.Failed != stats.Submitted {
+		t.Fatalf("Expected stats to account for %v tasks. Got: %+v", accepted.Load(), stats)
 	}
 }

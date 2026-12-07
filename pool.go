@@ -31,6 +31,7 @@ type Pool[T any] struct {
 
 	queue    []T
 	inFlight int
+	stats    Stats
 
 	running int
 	live    int
@@ -83,6 +84,7 @@ func (p *Pool[T]) Submit(ctx context.Context, task T) error {
 				return err
 			}
 			p.queue = append(p.queue, task)
+			p.stats.Submitted++
 			p.submitted()
 			return nil
 		}
@@ -112,6 +114,7 @@ func (p *Pool[T]) TrySubmit(task T) error {
 	}
 
 	p.queue = append(p.queue, task)
+	p.stats.Submitted++
 	p.submitted()
 	return nil
 }
@@ -164,6 +167,8 @@ func (p *Pool[T]) Shutdown(ctx context.Context) error {
 	leftover := p.queue
 	onFailure := p.onFailure
 	p.queue = nil
+	p.stats.Failed += int64(len(leftover))
+	p.stats.Aborted += int64(len(leftover))
 	p.aborted = true
 	p.cancel()
 	p.wakeAll()
@@ -339,18 +344,18 @@ func (p *Pool[T]) OnWorkerStop(f func()) error {
 	return nil
 }
 
-// Queued returns the number of tasks waiting in the queue.
-func (p *Pool[T]) Queued() int {
+// Stats returns a snapshot of what the pool has done and is doing.
+// A batch is counted when it finishes, after its hooks have run.
+func (p *Pool[T]) Stats() Stats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.queue)
-}
 
-// InFlight returns the number of tasks currently being processed.
-func (p *Pool[T]) InFlight() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.inFlight
+	s := p.stats
+	s.Queued = len(p.queue)
+	s.InFlight = p.inFlight
+	s.Workers = p.live
+
+	return s
 }
 
 func errNilHook() error {
@@ -433,6 +438,11 @@ type job[T any] struct {
 	onBatch   []func(batch []T)
 	onSuccess []func(batch []T)
 	onFailure []func(batch []T, err error)
+
+	succeeded int
+	failed    int
+	retries   int
+	panics    int
 }
 
 func (p *Pool[T]) run(onWorkerStart []func()) {
@@ -449,9 +459,13 @@ func (p *Pool[T]) run(onWorkerStart []func()) {
 		}
 
 		p.mu.Unlock()
-		p.process(j)
+		p.process(&j)
 		p.mu.Lock()
 
+		p.stats.Succeeded += int64(j.succeeded)
+		p.stats.Failed += int64(j.failed)
+		p.stats.Retries += int64(j.retries)
+		p.stats.Panics += int64(j.panics)
 		p.inFlight -= len(j.batch)
 		if len(p.queue) == 0 && p.inFlight == 0 {
 			p.idle.Broadcast()
@@ -546,12 +560,12 @@ func (p *Pool[T]) take() job[T] {
 	}
 }
 
-func (p *Pool[T]) process(j job[T]) {
+func (p *Pool[T]) process(j *job[T]) {
 	for _, f := range j.onBatch {
 		f(j.batch)
 	}
 
-	err := p.attempt(j.worker, j.batch)
+	err := p.attempt(j)
 
 	for attempt := 0; err != nil; attempt++ {
 		p.mu.Lock()
@@ -562,28 +576,32 @@ func (p *Pool[T]) process(j job[T]) {
 			break
 		}
 
-		err = p.attempt(j.worker, j.batch)
+		j.retries++
+		err = p.attempt(j)
 	}
 
 	if err != nil {
+		j.failed = len(j.batch)
 		for _, f := range j.onFailure {
 			f(j.batch, err)
 		}
 	} else {
+		j.succeeded = len(j.batch)
 		for _, f := range j.onSuccess {
 			f(j.batch)
 		}
 	}
 }
 
-func (p *Pool[T]) attempt(worker func(context.Context, []T) error, batch []T) (err error) {
+func (p *Pool[T]) attempt(j *job[T]) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			j.panics++
 			err = &PanicError{Value: r, Stack: debug.Stack()}
 		}
 	}()
 
-	return worker(p.ctx, batch)
+	return j.worker(p.ctx, j.batch)
 }
 
 func (p *Pool[T]) sleep(max time.Duration) bool {

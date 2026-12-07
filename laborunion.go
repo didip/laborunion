@@ -41,6 +41,39 @@ func (e *PanicError) Error() string {
 	return fmt.Sprintf("laborunion: worker panicked: %v", e.Value)
 }
 
+// Stats is a snapshot of what a pool has done and is doing.
+//
+// Once a pool is idle, Submitted equals Succeeded plus Failed. At any moment,
+// Submitted equals Succeeded plus Failed plus Queued plus InFlight.
+type Stats struct {
+	// Submitted is the number of tasks accepted by Submit and TrySubmit.
+	Submitted int64
+
+	// Succeeded is the number of tasks reported to the success hooks.
+	Succeeded int64
+
+	// Failed is the number of tasks reported to the failure hooks.
+	Failed int64
+
+	// Aborted is the part of Failed that Shutdown gave up on while still queued.
+	Aborted int64
+
+	// Retries is the number of additional attempts made after a failed one.
+	Retries int64
+
+	// Panics is the number of attempts in which the worker function panicked.
+	Panics int64
+
+	// Queued is the number of tasks waiting in the queue.
+	Queued int
+
+	// InFlight is the number of tasks taken from the queue whose batch has not finished.
+	InFlight int
+
+	// Workers is the number of workers currently running.
+	Workers int
+}
+
 // Settings is the complete set of values that can be changed while a pool is running.
 type Settings struct {
 	// Workers is the number of workers. Zero pauses the pool.

@@ -15,8 +15,10 @@ type Pool[T any] struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu   sync.Mutex
-	cond *sync.Cond
+	mu    sync.Mutex
+	work  *sync.Cond
+	space *sync.Cond
+	idle  *sync.Cond
 
 	worker   func(ctx context.Context, batch []T) error
 	settings Settings
@@ -52,7 +54,9 @@ func New[T any](worker func(ctx context.Context, batch []T) error) (*Pool[T], er
 		worker:   worker,
 		settings: DefaultSettings(),
 	}
-	p.cond = sync.NewCond(&p.mu)
+	p.work = sync.NewCond(&p.mu)
+	p.space = sync.NewCond(&p.mu)
+	p.idle = sync.NewCond(&p.mu)
 
 	p.mu.Lock()
 	p.scale()
@@ -73,20 +77,24 @@ func (p *Pool[T]) Submit(ctx context.Context, task T) error {
 		if p.closed {
 			return ErrClosed
 		}
+		if len(p.queue) < p.settings.QueueSize {
+			if err := ctx.Err(); err != nil {
+				p.space.Signal()
+				return err
+			}
+			p.queue = append(p.queue, task)
+			p.submitted()
+			return nil
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(p.queue) < p.settings.QueueSize {
-			p.queue = append(p.queue, task)
-			p.cond.Broadcast()
-			return nil
-		}
 		if !watching {
-			stop := context.AfterFunc(ctx, p.wake)
+			stop := context.AfterFunc(ctx, p.wakeSpace)
 			defer stop()
 			watching = true
 		}
-		p.cond.Wait()
+		p.space.Wait()
 	}
 }
 
@@ -104,7 +112,7 @@ func (p *Pool[T]) TrySubmit(task T) error {
 	}
 
 	p.queue = append(p.queue, task)
-	p.cond.Broadcast()
+	p.submitted()
 	return nil
 }
 
@@ -124,11 +132,11 @@ func (p *Pool[T]) Wait(ctx context.Context) error {
 			return err
 		}
 		if !watching {
-			stop := context.AfterFunc(ctx, p.wake)
+			stop := context.AfterFunc(ctx, p.wakeIdle)
 			defer stop()
 			watching = true
 		}
-		p.cond.Wait()
+		p.idle.Wait()
 	}
 }
 
@@ -143,13 +151,13 @@ func (p *Pool[T]) Shutdown(ctx context.Context) error {
 	p.mu.Lock()
 
 	p.closed = true
-	p.cond.Broadcast()
+	p.wakeAll()
 
-	stop := context.AfterFunc(ctx, p.wake)
+	stop := context.AfterFunc(ctx, p.wakeIdle)
 	defer stop()
 
 	for p.live > 0 && ctx.Err() == nil {
-		p.cond.Wait()
+		p.idle.Wait()
 	}
 
 	drained := p.live == 0
@@ -158,7 +166,7 @@ func (p *Pool[T]) Shutdown(ctx context.Context) error {
 	p.queue = nil
 	p.aborted = true
 	p.cancel()
-	p.cond.Broadcast()
+	p.wakeAll()
 
 	p.mu.Unlock()
 
@@ -369,6 +377,7 @@ func (p *Pool[T]) apply(s Settings) error {
 
 	p.settings = s
 	p.scale()
+	p.wakeAll()
 
 	return nil
 }
@@ -379,13 +388,51 @@ func (p *Pool[T]) scale() {
 		p.live++
 		go p.run(p.onWorkerStart)
 	}
-	p.cond.Broadcast()
 }
 
-func (p *Pool[T]) wake() {
+func (p *Pool[T]) submitted() {
+	n := len(p.queue)
+	if n == 1 || n >= p.settings.BatchSize || n >= p.settings.QueueSize || p.settings.BatchLinger <= 0 {
+		p.work.Signal()
+	}
+}
+
+func (p *Pool[T]) handOver() {
+	if len(p.queue) > 0 {
+		p.work.Signal()
+	}
+}
+
+func (p *Pool[T]) wakeAll() {
+	p.work.Broadcast()
+	p.space.Broadcast()
+	p.idle.Broadcast()
+}
+
+func (p *Pool[T]) wakeWork() {
 	p.mu.Lock()
-	p.cond.Broadcast()
+	p.work.Broadcast()
 	p.mu.Unlock()
+}
+
+func (p *Pool[T]) wakeSpace() {
+	p.mu.Lock()
+	p.space.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *Pool[T]) wakeIdle() {
+	p.mu.Lock()
+	p.idle.Broadcast()
+	p.mu.Unlock()
+}
+
+type job[T any] struct {
+	batch     []T
+	worker    func(ctx context.Context, batch []T) error
+	onBatch   []func(batch []T)
+	onSuccess []func(batch []T)
+	onFailure []func(batch []T, err error)
 }
 
 func (p *Pool[T]) run(onWorkerStart []func()) {
@@ -393,15 +440,24 @@ func (p *Pool[T]) run(onWorkerStart []func()) {
 		f()
 	}
 
+	p.mu.Lock()
+
 	for {
-		batch, ok := p.next()
+		j, ok := p.next()
 		if !ok {
 			break
 		}
-		p.process(batch)
+
+		p.mu.Unlock()
+		p.process(j)
+		p.mu.Lock()
+
+		p.inFlight -= len(j.batch)
+		if len(p.queue) == 0 && p.inFlight == 0 {
+			p.idle.Broadcast()
+		}
 	}
 
-	p.mu.Lock()
 	onWorkerStop := p.onWorkerStop
 	p.mu.Unlock()
 
@@ -411,14 +467,11 @@ func (p *Pool[T]) run(onWorkerStart []func()) {
 
 	p.mu.Lock()
 	p.live--
-	p.cond.Broadcast()
+	p.idle.Broadcast()
 	p.mu.Unlock()
 }
 
-func (p *Pool[T]) next() ([]T, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
+func (p *Pool[T]) next() (job[T], bool) {
 	var deadline time.Time
 	var timer *time.Timer
 
@@ -434,7 +487,8 @@ func (p *Pool[T]) next() ([]T, bool) {
 	for {
 		if p.aborted || p.running > p.settings.Workers {
 			p.running--
-			return nil, false
+			p.handOver()
+			return job[T]{}, false
 		}
 
 		n := len(p.queue)
@@ -442,10 +496,10 @@ func (p *Pool[T]) next() ([]T, bool) {
 		if n == 0 {
 			if p.closed {
 				p.running--
-				return nil, false
+				return job[T]{}, false
 			}
 			stopTimer()
-			p.cond.Wait()
+			p.work.Wait()
 			continue
 		}
 
@@ -455,16 +509,16 @@ func (p *Pool[T]) next() ([]T, bool) {
 
 		if deadline.IsZero() {
 			deadline = time.Now().Add(p.settings.BatchLinger)
-			timer = time.AfterFunc(p.settings.BatchLinger, p.wake)
+			timer = time.AfterFunc(p.settings.BatchLinger, p.wakeWork)
 		} else if !time.Now().Before(deadline) {
 			return p.take(), true
 		}
 
-		p.cond.Wait()
+		p.work.Wait()
 	}
 }
 
-func (p *Pool[T]) take() []T {
+func (p *Pool[T]) take() job[T] {
 	n := min(len(p.queue), p.settings.BatchSize)
 
 	batch := make([]T, n)
@@ -473,22 +527,31 @@ func (p *Pool[T]) take() []T {
 	p.queue = p.queue[n:]
 
 	p.inFlight += n
-	p.cond.Broadcast()
 
-	return batch
+	if n > 16 {
+		p.space.Broadcast()
+	} else {
+		for range n {
+			p.space.Signal()
+		}
+	}
+	p.handOver()
+
+	return job[T]{
+		batch:     batch,
+		worker:    p.worker,
+		onBatch:   p.onBatch,
+		onSuccess: p.onSuccess,
+		onFailure: p.onFailure,
+	}
 }
 
-func (p *Pool[T]) process(batch []T) {
-	p.mu.Lock()
-	worker := p.worker
-	onBatch, onSuccess, onFailure := p.onBatch, p.onSuccess, p.onFailure
-	p.mu.Unlock()
-
-	for _, f := range onBatch {
-		f(batch)
+func (p *Pool[T]) process(j job[T]) {
+	for _, f := range j.onBatch {
+		f(j.batch)
 	}
 
-	err := p.attempt(worker, batch)
+	err := p.attempt(j.worker, j.batch)
 
 	for attempt := 0; err != nil; attempt++ {
 		p.mu.Lock()
@@ -499,23 +562,18 @@ func (p *Pool[T]) process(batch []T) {
 			break
 		}
 
-		err = p.attempt(worker, batch)
+		err = p.attempt(j.worker, j.batch)
 	}
 
 	if err != nil {
-		for _, f := range onFailure {
-			f(batch, err)
+		for _, f := range j.onFailure {
+			f(j.batch, err)
 		}
 	} else {
-		for _, f := range onSuccess {
-			f(batch)
+		for _, f := range j.onSuccess {
+			f(j.batch)
 		}
 	}
-
-	p.mu.Lock()
-	p.inFlight -= len(batch)
-	p.cond.Broadcast()
-	p.mu.Unlock()
 }
 
 func (p *Pool[T]) attempt(worker func(context.Context, []T) error, batch []T) (err error) {

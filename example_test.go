@@ -104,6 +104,54 @@ func ExampleBind() {
 	// goodbye 8
 }
 
+func Example_nestedConfig() {
+	type poolConfig struct {
+		Workers int `json:"workers"`
+		Batch   int `json:"batch"`
+	}
+	type serviceConfig struct {
+		Pools map[string]poolConfig `json:"pools"`
+	}
+
+	decode := func(raw string) serviceConfig {
+		var c serviceConfig
+		json.Unmarshal([]byte(raw), &c)
+		return c
+	}
+	settingsOf := func(name string) func(serviceConfig) laborunion.Settings {
+		return func(c serviceConfig) laborunion.Settings {
+			s := laborunion.DefaultSettings()
+			s.Workers = c.Pools[name].Workers
+			s.BatchSize = c.Pools[name].Batch
+			return s
+		}
+	}
+
+	live := laborunion.NewLive(decode(`{"pools": {"email": {"workers": 2, "batch": 10}, "sms": {"workers": 4, "batch": 1}}}`))
+
+	email, _ := laborunion.New(func(ctx context.Context, tasks []string) error { return nil })
+	sms, _ := laborunion.New(func(ctx context.Context, tasks []string) error { return nil })
+
+	laborunion.Bind(live, email, settingsOf("email"))
+	laborunion.Bind(live, sms, settingsOf("sms"))
+	fmt.Println(email.Settings().Workers, email.Settings().BatchSize, sms.Settings().Workers, sms.Settings().BatchSize)
+
+	live.Set(decode(`{"pools": {"email": {"workers": 8, "batch": 50}, "sms": {"workers": 4, "batch": 1}}}`))
+	fmt.Println(email.Settings().Workers, email.Settings().BatchSize, sms.Settings().Workers, sms.Settings().BatchSize)
+
+	fmt.Println(live.Set(decode(`{"pools": {"email": {"workers": 8, "batch": 50}}}`)))
+	fmt.Println(email.Settings().Workers, sms.Settings().Workers)
+
+	email.Shutdown(context.Background())
+	sms.Shutdown(context.Background())
+
+	// Output:
+	// 2 10 4 1
+	// 8 50 4 1
+	// laborunion: invalid value: batch size must be at least 1, got 0
+	// 8 4
+}
+
 func ExampleNewFileSource() {
 	live := laborunion.NewLive(AppConfig{Greeting: "hello", Concurrency: 1, ChunkSize: 1})
 

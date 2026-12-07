@@ -225,6 +225,73 @@ hi
 
 * The config is shared by all readers. Treat maps and slices inside it as read-only.
 
+### Any shape of config
+
+The config type is yours, so it can be nested, hold maps and lists, and drive several pools at once. Here one config holds a map of pools, and each pool picks its own entry:
+
+```go
+type poolConfig struct {
+    Workers int `json:"workers"`
+    Batch   int `json:"batch"`
+}
+type serviceConfig struct {
+    Pools map[string]poolConfig `json:"pools"`
+}
+
+decode := func(raw string) serviceConfig {
+    var c serviceConfig
+    json.Unmarshal([]byte(raw), &c)
+    return c
+}
+settingsOf := func(name string) func(serviceConfig) laborunion.Settings {
+    return func(c serviceConfig) laborunion.Settings {
+        s := laborunion.DefaultSettings()
+        s.Workers = c.Pools[name].Workers
+        s.BatchSize = c.Pools[name].Batch
+        return s
+    }
+}
+
+live := laborunion.NewLive(decode(`{"pools": {"email": {"workers": 2, "batch": 10}, "sms": {"workers": 4, "batch": 1}}}`))
+
+email, _ := laborunion.New(func(ctx context.Context, tasks []string) error { return nil })
+sms, _ := laborunion.New(func(ctx context.Context, tasks []string) error { return nil })
+
+laborunion.Bind(live, email, settingsOf("email"))
+laborunion.Bind(live, sms, settingsOf("sms"))
+fmt.Println(email.Settings().Workers, email.Settings().BatchSize, sms.Settings().Workers, sms.Settings().BatchSize)
+
+live.Set(decode(`{"pools": {"email": {"workers": 8, "batch": 50}, "sms": {"workers": 4, "batch": 1}}}`))
+fmt.Println(email.Settings().Workers, email.Settings().BatchSize, sms.Settings().Workers, sms.Settings().BatchSize)
+
+fmt.Println(live.Set(decode(`{"pools": {"email": {"workers": 8, "batch": 50}}}`)))
+fmt.Println(email.Settings().Workers, sms.Settings().Workers)
+
+email.Shutdown(context.Background())
+sms.Shutdown(context.Background())
+```
+
+Output:
+
+```
+2 10 4 1
+8 50 4 1
+laborunion: invalid value: batch size must be at least 1, got 0
+8 4
+```
+
+* The first `Set` changes only the `email` entry, so only that pool changes.
+
+* The last `Set` drops the `sms` entry. That maps to invalid settings for the `sms` pool, so the whole config is rejected and both pools stay as they were.
+
+* Values the pools do not use, such as credentials or feature flags, can sit in the same type. The worker function reads them with `live.Get()`.
+
+What the library needs from you is the decode function and one settings function per pool. Beyond that there are two limits:
+
+* `NewFileSource` reads one file. A config spread over several files needs a fetch function of your own that reads them all, passed to `NewPollSource` or `NewChannelSource`.
+
+* A `Live` holds one type. Unrelated configs go in separate `Live` values, each with its own source.
+
 ### Reloading from a file
 
 ```go
@@ -277,6 +344,8 @@ Edit `app.json` and the pool adapts right away:
 * A file that cannot be read, decoded or validated is reported to the `OnError` hooks. The current config stays in place and watching continues.
 
 * An error identical to the previous one is not reported again until a config was applied in between.
+
+* After a change is reported, the file is read 50ms later, so that an editor that writes in several steps is read once, when it is done.
 
 * `Watch` blocks until its context ends, so run it on its own goroutine.
 
@@ -621,6 +690,8 @@ One `Live` can be watched from several sources at once, each with its own `Watch
 
     * An empty `TaskErrors` means no task failed.
 
+    * `TaskErrors` must be returned as is. Wrapped in another error, it is treated as one error for the whole batch.
+
     * An index outside the batch fails the whole batch with an error that wraps `laborunion.ErrInvalid`.
 
 9. A time limit per attempt.
@@ -649,7 +720,7 @@ One `Live` can be watched from several sources at once, each with its own `Watch
     timeouts: 1
     ```
 
-    When an attempt runs past `BatchTimeout`, the context passed to the worker function is cancelled. A worker function that returns is retried like any other failure. One that ignores its context keeps its worker busy, and shows up in `Stats().Overdue` until it returns.
+    When an attempt runs past `BatchTimeout`, the context passed to the worker function is cancelled. A worker function that returns is retried like any other failure. One that ignores its context keeps its worker busy, and shows up in `Stats().Overdue` until it returns. `Stats().Timeouts` counts an attempt only once it has returned.
 
 10. Hooks for logging or other purposes.
 

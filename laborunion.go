@@ -1,367 +1,513 @@
+// Package laborunion provides a dynamically resizable worker pool with batching and retries.
 package laborunion
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
+	"runtime/debug"
 	"sync"
 	"time"
 )
 
-func New() *WorkerPool {
-	return &WorkerPool{
-		quitChan:             make(chan bool),
-		inChan:               make(chan interface{}),
-		retries:              3, // default
-		maxRetryMilliseconds: 5, // default
-		batchSize:            1, // default
+const (
+	defaultQueueSize    = 1
+	defaultBatchSize    = 1
+	defaultBatchLinger  = 100 * time.Millisecond
+	defaultRetries      = 3
+	defaultRetryBackoff = 5 * time.Millisecond
+)
+
+var (
+	// ErrClosed is returned when the pool no longer accepts tasks or workers.
+	ErrClosed = errors.New("laborunion: pool is closed")
+
+	// ErrAborted is reported for tasks that were still queued when shutdown gave up on them.
+	ErrAborted = errors.New("laborunion: aborted by shutdown")
+
+	// ErrInvalid is returned when a setting is given a value outside its valid range.
+	ErrInvalid = errors.New("laborunion: invalid value")
+)
+
+// PanicError is the error reported when the worker function panics.
+type PanicError struct {
+	Value any
+	Stack []byte
+}
+
+func (e *PanicError) Error() string {
+	return fmt.Sprintf("laborunion: worker panicked: %v", e.Value)
+}
+
+// Option configures a Pool at construction time.
+type Option[T any] func(*Pool[T])
+
+// WithOnBatch sets a function to be executed right before a batch is handed to the worker function.
+func WithOnBatch[T any](f func(batch []T)) Option[T] {
+	return func(p *Pool[T]) { p.onBatch = f }
+}
+
+// WithOnSuccess sets a function to be executed when a batch finished successfully.
+func WithOnSuccess[T any](f func(batch []T)) Option[T] {
+	return func(p *Pool[T]) { p.onSuccess = f }
+}
+
+// WithOnFailure sets a function to be executed when a batch failed for good.
+func WithOnFailure[T any](f func(batch []T, err error)) Option[T] {
+	return func(p *Pool[T]) { p.onFailure = f }
+}
+
+// WithOnWorkerStart sets a function to be executed when a worker starts.
+func WithOnWorkerStart[T any](f func()) Option[T] {
+	return func(p *Pool[T]) { p.onWorkerStart = f }
+}
+
+// WithOnWorkerStop sets a function to be executed when a worker stops.
+func WithOnWorkerStop[T any](f func()) Option[T] {
+	return func(p *Pool[T]) { p.onWorkerStop = f }
+}
+
+// Pool is a worker pool. Every task accepted by Submit or TrySubmit ends in
+// exactly one call of either the success hook or the failure hook.
+type Pool[T any] struct {
+	worker func(ctx context.Context, batch []T) error
+
+	onBatch       func([]T)
+	onSuccess     func([]T)
+	onFailure     func([]T, error)
+	onWorkerStart func()
+	onWorkerStop  func()
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu   sync.Mutex
+	cond *sync.Cond
+
+	queue    []T
+	inFlight int
+
+	queueSize    int
+	batchSize    int
+	batchLinger  time.Duration
+	retries      int
+	retryBackoff time.Duration
+
+	target  int
+	running int
+	live    int
+
+	closed  bool
+	aborted bool
+}
+
+// New creates a pool that processes batches of tasks with the worker function.
+// The pool starts with zero workers; call SetWorkerCount to start some.
+func New[T any](worker func(ctx context.Context, batch []T) error, opts ...Option[T]) (*Pool[T], error) {
+	if worker == nil {
+		return nil, fmt.Errorf("%w: worker function must not be nil", ErrInvalid)
 	}
-}
 
-type WorkerPool struct {
-	quitChan   chan bool
-	inChan     chan interface{}
-	inChanSize int
+	ctx, cancel := context.WithCancel(context.Background())
 
-	// hooks
-	beforeBatchingHook func()
-	afterBatchingHook  func([]interface{})
-	onFailedWork       func(error)
-	onSuccessWork      func([]interface{})
-	onNewWorker        func()
-	onDeleteWorker     func()
-
-	worker      func([]interface{}) error
-	workerCount int
-
-	retries              int
-	maxRetryMilliseconds int
-	batchSize            int
-
-	mtx sync.RWMutex
-}
-
-// ------------------------------------
-// Hooks
-// ------------------------------------
-
-// SetBeforeBatchingHook sets function to be executed before batching.
-func (p *WorkerPool) SetBeforeBatchingHook(f func()) {
-	p.mtx.Lock()
-	p.beforeBatchingHook = f
-	p.mtx.Unlock()
-}
-
-// GetBeforeBatchingHook returns function to be executed before batching.
-func (p *WorkerPool) GetBeforeBatchingHook() func() {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.beforeBatchingHook
-}
-
-// SetAfterBatchingHook sets function to be executed after batching.
-func (p *WorkerPool) SetAfterBatchingHook(f func([]interface{})) {
-	p.mtx.Lock()
-	p.afterBatchingHook = f
-	p.mtx.Unlock()
-}
-
-// GetAfterBatchingHook returns function to be executed after batching.
-func (p *WorkerPool) GetAfterBatchingHook() func([]interface{}) {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.afterBatchingHook
-}
-
-// SetOnNewWorker returns function to be executed when a worker is created.
-func (p *WorkerPool) SetOnNewWorker(f func()) {
-	p.mtx.Lock()
-	p.onNewWorker = f
-	p.mtx.Unlock()
-}
-
-// GetOnNewWorker returns function to be executed when a worker is created.
-func (p *WorkerPool) GetOnNewWorker() func() {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.onNewWorker
-}
-
-// SetOnDeleteWorker returns function to be executed when a worker is deleted.
-func (p *WorkerPool) SetOnDeleteWorker(f func()) {
-	p.mtx.Lock()
-	p.onDeleteWorker = f
-	p.mtx.Unlock()
-}
-
-// GetOnDeleteWorker returns function to be executed when a worker is deleted.
-func (p *WorkerPool) GetOnDeleteWorker() func() {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.onDeleteWorker
-}
-
-// SetOnFailedWork sets function to be executed when worker failed to finish.
-func (p *WorkerPool) SetOnFailedWork(f func(error)) {
-	p.mtx.Lock()
-	p.onFailedWork = f
-	p.mtx.Unlock()
-}
-
-// GetOnFailedWork returns function to be executed when worker failed to finish.
-func (p *WorkerPool) GetOnFailedWork() func(error) {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.onFailedWork
-}
-
-// SetOnSuccessWork sets function to be executed when worker finished successfully.
-func (p *WorkerPool) SetOnSuccessWork(f func([]interface{})) {
-	p.mtx.Lock()
-	p.onSuccessWork = f
-	p.mtx.Unlock()
-}
-
-// GetOnSuccessWork returns function to be executed when worker finished successfully.
-func (p *WorkerPool) GetOnSuccessWork() func([]interface{}) {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.onSuccessWork
-}
-
-// Run pulls tasks and use worker function to process the task.
-// It must be executed as goroutine because it blocks forever.
-func (p *WorkerPool) Run() error {
-	if p.GetWorker() == nil {
-		return fmt.Errorf("WorkerPool is missing the worker function")
+	p := &Pool[T]{
+		worker:       worker,
+		ctx:          ctx,
+		cancel:       cancel,
+		queueSize:    defaultQueueSize,
+		batchSize:    defaultBatchSize,
+		batchLinger:  defaultBatchLinger,
+		retries:      defaultRetries,
+		retryBackoff: defaultRetryBackoff,
 	}
+	p.cond = sync.NewCond(&p.mu)
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+
+	return p, nil
+}
+
+// Submit queues a task. It blocks while the queue is full.
+// It returns ErrClosed after Shutdown, or the context's error if ctx ends first.
+func (p *Pool[T]) Submit(ctx context.Context, task T) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	watching := false
 
 	for {
-		// 1. Execute custom logic before batching happens.
-		if p.GetBeforeBatchingHook() != nil {
-			p.GetBeforeBatchingHook()()
+		if p.closed {
+			return ErrClosed
 		}
-
-		tasks := make([]interface{}, 0)
-
-		// 2. Pull N number of tasks from InChan and batch them into a slice.
-		for i := 0; i < p.GetBatchSize(); i++ {
-			select {
-			case task, ok := <-p.GetInChan():
-				if ok {
-					tasks = append(tasks, task)
-				}
-
-			case <-p.GetQuitChan():
-				return nil
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-
-		// 3. Execute custom logic after batching happens.
-		if p.GetAfterBatchingHook() != nil {
-			p.GetAfterBatchingHook()(tasks)
+		if len(p.queue) < p.queueSize {
+			p.queue = append(p.queue, task)
+			p.cond.Broadcast()
+			return nil
 		}
-
-		// 4. Loop through every single task and executes them.
-		var err error
-
-		if p.GetRetries() > 0 {
-			for i := 0; i < p.GetRetries(); i++ {
-				err = p.GetWorker()(tasks)
-				if err == nil {
-					break
-				}
-
-				// Sleep between retrying
-				time.Sleep(p.RetryDuration())
-			}
-
-		} else {
-			err = p.GetWorker()(tasks)
+		if !watching {
+			stop := context.AfterFunc(ctx, p.wake)
+			defer stop()
+			watching = true
 		}
-
-		if err != nil {
-			if p.GetOnFailedWork() != nil {
-				p.GetOnFailedWork()(err)
-			}
-		} else {
-			if p.GetOnSuccessWork() != nil {
-				p.GetOnSuccessWork()(tasks)
-			}
-		}
+		p.cond.Wait()
 	}
+}
+
+// TrySubmit queues a task without blocking. It returns false if the queue is full or the pool is closed.
+func (p *Pool[T]) TrySubmit(task T) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed || len(p.queue) >= p.queueSize {
+		return false
+	}
+
+	p.queue = append(p.queue, task)
+	p.cond.Broadcast()
+	return true
+}
+
+// Wait blocks until the queue is empty and no batch is being processed.
+// The pool remains usable afterwards.
+func (p *Pool[T]) Wait(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	watching := false
+
+	for {
+		if len(p.queue) == 0 && p.inFlight == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !watching {
+			stop := context.AfterFunc(ctx, p.wake)
+			defer stop()
+			watching = true
+		}
+		p.cond.Wait()
+	}
+}
+
+// Shutdown stops accepting tasks, lets the workers drain the queue, and returns nil
+// once every worker has exited.
+//
+// If ctx ends first, the context passed to the worker function is cancelled, tasks
+// still queued are reported to the failure hook with ErrAborted, and the context's
+// error is returned. If no worker is left to drain the queue, the queued tasks are
+// reported the same way and ErrAborted is returned.
+func (p *Pool[T]) Shutdown(ctx context.Context) error {
+	p.mu.Lock()
+
+	p.closed = true
+	p.cond.Broadcast()
+
+	stop := context.AfterFunc(ctx, p.wake)
+	defer stop()
+
+	for p.live > 0 && ctx.Err() == nil {
+		p.cond.Wait()
+	}
+
+	drained := p.live == 0
+	leftover := p.queue
+	p.queue = nil
+	p.aborted = true
+	p.cancel()
+	p.cond.Broadcast()
+
+	p.mu.Unlock()
+
+	if len(leftover) > 0 && p.onFailure != nil {
+		p.onFailure(leftover, ErrAborted)
+	}
+
+	if !drained {
+		return ctx.Err()
+	}
+	if len(leftover) > 0 {
+		return ErrAborted
+	}
+	return nil
+}
+
+// SetWorkerCount sets the number of workers. Extra workers start immediately;
+// surplus workers stop after finishing the batch they are working on.
+func (p *Pool[T]) SetWorkerCount(n int) error {
+	if n < 0 {
+		return fmt.Errorf("%w: worker count must not be negative, got %d", ErrInvalid, n)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		return ErrClosed
+	}
+
+	p.target = n
+	for p.running < p.target {
+		p.running++
+		p.live++
+		go p.run()
+	}
+	p.cond.Broadcast()
 
 	return nil
 }
 
-// SetWorkerCount updates the total number of workers as well as adding/removing workers.
-// It returns number of added/removed workers.
-func (p *WorkerPool) SetWorkerCount(newCount int) int {
-	oldCount := p.workerCount
-	diff := newCount - oldCount
+// SetBatchSize sets the maximum number of tasks handed to the worker function at once.
+func (p *Pool[T]) SetBatchSize(n int) error {
+	if n < 1 {
+		return fmt.Errorf("%w: batch size must be at least 1, got %d", ErrInvalid, n)
+	}
 
-	p.mtx.Lock()
-	p.workerCount = newCount
-	p.mtx.Unlock()
+	p.mu.Lock()
+	p.batchSize = n
+	p.cond.Broadcast()
+	p.mu.Unlock()
 
-	counter := 0
+	return nil
+}
 
-	if diff < 0 {
-		for i := 0; i < diff*-1; i++ {
-			p.GetQuitChan() <- true
+// SetBatchLinger sets how long a worker waits for a batch to fill up before
+// processing a partial one. Zero means partial batches are processed immediately.
+func (p *Pool[T]) SetBatchLinger(d time.Duration) error {
+	if d < 0 {
+		return fmt.Errorf("%w: batch linger must not be negative, got %v", ErrInvalid, d)
+	}
 
-			if p.GetOnDeleteWorker() != nil {
-				p.GetOnDeleteWorker()()
+	p.mu.Lock()
+	p.batchLinger = d
+	p.cond.Broadcast()
+	p.mu.Unlock()
+
+	return nil
+}
+
+// SetQueueSize sets how many tasks can wait in the queue before Submit blocks.
+// Shrinking below the current backlog does not drop tasks.
+func (p *Pool[T]) SetQueueSize(n int) error {
+	if n < 1 {
+		return fmt.Errorf("%w: queue size must be at least 1, got %d", ErrInvalid, n)
+	}
+
+	p.mu.Lock()
+	p.queueSize = n
+	p.cond.Broadcast()
+	p.mu.Unlock()
+
+	return nil
+}
+
+// SetRetries sets how many additional attempts a failed batch gets.
+func (p *Pool[T]) SetRetries(n int) error {
+	if n < 0 {
+		return fmt.Errorf("%w: retries must not be negative, got %d", ErrInvalid, n)
+	}
+
+	p.mu.Lock()
+	p.retries = n
+	p.mu.Unlock()
+
+	return nil
+}
+
+// SetRetryBackoff sets the upper bound of the randomized sleep between attempts.
+// Zero means no sleep.
+func (p *Pool[T]) SetRetryBackoff(max time.Duration) error {
+	if max < 0 {
+		return fmt.Errorf("%w: retry backoff must not be negative, got %v", ErrInvalid, max)
+	}
+
+	p.mu.Lock()
+	p.retryBackoff = max
+	p.mu.Unlock()
+
+	return nil
+}
+
+// WorkerCount returns the number of workers the pool is set to run.
+func (p *Pool[T]) WorkerCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.target
+}
+
+// Queued returns the number of tasks waiting in the queue.
+func (p *Pool[T]) Queued() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue)
+}
+
+// InFlight returns the number of tasks currently being processed.
+func (p *Pool[T]) InFlight() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inFlight
+}
+
+func (p *Pool[T]) wake() {
+	p.mu.Lock()
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *Pool[T]) run() {
+	if p.onWorkerStart != nil {
+		p.onWorkerStart()
+	}
+
+	for {
+		batch, ok := p.next()
+		if !ok {
+			break
+		}
+		p.process(batch)
+	}
+
+	if p.onWorkerStop != nil {
+		p.onWorkerStop()
+	}
+
+	p.mu.Lock()
+	p.live--
+	p.cond.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *Pool[T]) next() ([]T, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var deadline time.Time
+	var timer *time.Timer
+
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		deadline = time.Time{}
+	}
+	defer stopTimer()
+
+	for {
+		if p.aborted || p.running > p.target {
+			p.running--
+			return nil, false
+		}
+
+		n := len(p.queue)
+
+		if n == 0 {
+			if p.closed {
+				p.running--
+				return nil, false
 			}
-
-			p.mtx.Lock()
-			counter += 1
-			p.mtx.Unlock()
+			stopTimer()
+			p.cond.Wait()
+			continue
 		}
 
-	} else if diff > 0 {
-		for i := 0; i < diff; i++ {
-			go p.Run()
-
-			if p.GetOnNewWorker() != nil {
-				p.GetOnNewWorker()()
-			}
-
-			p.mtx.Lock()
-			counter += 1
-			p.mtx.Unlock()
+		if n >= p.batchSize || n >= p.queueSize || p.closed || p.batchLinger <= 0 {
+			return p.take(), true
 		}
-	}
 
-	return counter
-}
-
-// GetWorkerCount returns the total number of workers.
-func (p *WorkerPool) GetWorkerCount() int {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.workerCount
-}
-
-// RetryDuration returns randomized duration for retry sleep.
-func (p *WorkerPool) RetryDuration() time.Duration {
-	return time.Duration(rand.Intn(p.GetMaxRetryMilliseconds())) * time.Millisecond
-}
-
-// SetMaxRetryMilliseconds sets maxRetryMilliseconds
-func (p *WorkerPool) SetMaxRetryMilliseconds(ms int) {
-	p.mtx.Lock()
-	p.maxRetryMilliseconds = ms
-	p.mtx.Unlock()
-}
-
-// GetMaxRetryMilliseconds returns maxRetryMilliseconds
-func (p *WorkerPool) GetMaxRetryMilliseconds() int {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.maxRetryMilliseconds
-}
-
-// SetRetries sets the number of retries.
-func (p *WorkerPool) SetRetries(retries int) {
-	p.mtx.Lock()
-	p.retries = retries
-	p.mtx.Unlock()
-}
-
-// GetRetries returns the number of retries.
-func (p *WorkerPool) GetRetries() int {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.retries
-}
-
-// SetBatchSize sets the batch size.
-func (p *WorkerPool) SetBatchSize(batchSize int) {
-	p.mtx.Lock()
-	p.batchSize = batchSize
-	p.mtx.Unlock()
-}
-
-// GetBatchSize returns the batch size.
-func (p *WorkerPool) GetBatchSize() int {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.batchSize
-}
-
-// SetQuitChan sets the quit channel.
-func (p *WorkerPool) SetQuitChan(quitChan chan bool) {
-	p.mtx.Lock()
-	p.quitChan = quitChan
-	p.mtx.Unlock()
-}
-
-// SetQuitChan returns the quit channel.
-func (p *WorkerPool) GetQuitChan() chan bool {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.quitChan
-}
-
-// ResizeInChan destroys the old imput channel and create a new input channel with the new size.
-func (p *WorkerPool) ResizeInChan(inChanSize int) {
-	// 1. Kill all existing workers
-	if p.GetWorkerCount() > 0 {
-		for i := 0; i < p.GetWorkerCount(); i++ {
-			p.GetQuitChan() <- true
+		if deadline.IsZero() {
+			deadline = time.Now().Add(p.batchLinger)
+			timer = time.AfterFunc(p.batchLinger, p.wake)
+		} else if !time.Now().Before(deadline) {
+			return p.take(), true
 		}
-	}
 
-	// 2. Close old channel
-	if p.GetInChan() != nil {
-		close(p.inChan)
-	}
-
-	// 3. Create a new channel
-	// if size > 0, create a buffered channel
-	// if size == 0, create an unbuffered channel
-	var newChan chan interface{}
-	if inChanSize > 0 {
-		newChan = make(chan interface{}, inChanSize)
-	} else {
-		newChan = make(chan interface{})
-	}
-
-	p.mtx.Lock()
-	p.inChan = newChan
-	p.inChanSize = inChanSize
-	p.mtx.Unlock()
-
-	// 4. Spawn new workers
-	for i := 0; i < p.GetWorkerCount(); i++ {
-		go p.Run()
+		p.cond.Wait()
 	}
 }
 
-// GetInChan returns the input channel.
-func (p *WorkerPool) GetInChan() chan interface{} {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.inChan
+func (p *Pool[T]) take() []T {
+	n := min(len(p.queue), p.batchSize)
+
+	batch := make([]T, n)
+	copy(batch, p.queue)
+	clear(p.queue[:n])
+	p.queue = p.queue[n:]
+
+	p.inFlight += n
+	p.cond.Broadcast()
+
+	return batch
 }
 
-// GetInChanSize returns the size of input channel.
-func (p *WorkerPool) GetInChanSize() int {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.inChanSize
+func (p *Pool[T]) process(batch []T) {
+	if p.onBatch != nil {
+		p.onBatch(batch)
+	}
+
+	err := p.attempt(batch)
+
+	for attempt := 0; err != nil; attempt++ {
+		p.mu.Lock()
+		retries, backoff := p.retries, p.retryBackoff
+		p.mu.Unlock()
+
+		if attempt >= retries || !p.sleep(backoff) {
+			break
+		}
+
+		err = p.attempt(batch)
+	}
+
+	if err != nil {
+		if p.onFailure != nil {
+			p.onFailure(batch, err)
+		}
+	} else if p.onSuccess != nil {
+		p.onSuccess(batch)
+	}
+
+	p.mu.Lock()
+	p.inFlight -= len(batch)
+	p.cond.Broadcast()
+	p.mu.Unlock()
 }
 
-// SetWorker sets worker (defined as function hook).
-func (p *WorkerPool) SetWorker(worker func([]interface{}) error) {
-	p.mtx.Lock()
-	p.worker = worker
-	p.mtx.Unlock()
+func (p *Pool[T]) attempt(batch []T) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = &PanicError{Value: r, Stack: debug.Stack()}
+		}
+	}()
+
+	return p.worker(p.ctx, batch)
 }
 
-// GetWorker returns worker (defined as function hook).
-func (p *WorkerPool) GetWorker() func([]interface{}) error {
-	p.mtx.RLock()
-	defer p.mtx.RUnlock()
-	return p.worker
+func (p *Pool[T]) sleep(max time.Duration) bool {
+	if p.ctx.Err() != nil {
+		return false
+	}
+	if max <= 0 {
+		return true
+	}
+
+	timer := time.NewTimer(rand.N(max + 1))
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return true
+	case <-p.ctx.Done():
+		return false
+	}
 }

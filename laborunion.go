@@ -1,5 +1,5 @@
 // Package laborunion provides a worker pool that adapts while it runs: a bounded
-// queue, a resizable set of workers, batching, retries, and live config.
+// queue, a resizable set of workers, batching, retries, timeouts, and live config.
 //
 // The same rules hold across the whole package:
 //

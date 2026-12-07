@@ -1,13 +1,14 @@
-[![GoDoc](https://godoc.org/github.com/didip/laborunion?status.svg)](http://godoc.org/github.com/didip/laborunion)
+[![Go Reference](https://pkg.go.dev/badge/github.com/didip/laborunion.svg)](https://pkg.go.dev/github.com/didip/laborunion)
+[![Test](https://github.com/didip/laborunion/actions/workflows/test.yml/badge.svg)](https://github.com/didip/laborunion/actions/workflows/test.yml)
 [![license](http://img.shields.io/badge/license-MIT-red.svg?style=flat)](https://raw.githubusercontent.com/didip/laborunion/master/LICENSE)
 
 ## laborunion
 
 It's a worker pool library that adapts while it runs: a bounded queue, a resizable set of workers, batching, retries, and live config without restart.
 
-Requires Go 1.27 or newer. No external libraries used.
+Requires Go 1.27 or newer. One external library is used: [fsnotify](https://github.com/fsnotify/fsnotify), to notice when a config file changes.
 
-Every code block in this README that shows a complete example is a copy of an example function in [example_test.go](example_test.go). `go test` compiles all of them and checks the output shown.
+Every Go code block in this README is a copy of code in [example_test.go](example_test.go). `go test` compiles all of them, checks the output shown, and fails when a block here no longer matches.
 
 
 ## Why
@@ -32,7 +33,7 @@ laborunion is built around that last sentence. The idea is borrowed from Erlang,
 
 What it does not try to be:
 
-* **It is not Erlang.** Go cannot load new code into a running program or kill a goroutine from outside. The worker function you swap in must already be compiled into the binary, and a worker that ignores its context cannot be stopped.
+* **It is not Erlang.** Go cannot load new code into a running program or kill a goroutine from outside. The worker function you swap in must already be compiled into the binary. A worker function that ignores its context cannot be stopped; the pool can only cancel that context and report the worker as overdue.
 
 * **It is not the fastest pool.** Correctness comes first: tasks pass through one lock. Measured against a bare channel, that costs about half a microsecond per task without batching and about 0.1 to 0.2 microseconds with it. See [Performance](#performance). That is nothing next to a network call and too much for tiny CPU-only tasks.
 
@@ -87,7 +88,7 @@ The same rules hold across the whole library.
 
 4. **After `Shutdown`, every call that would change a pool returns `laborunion.ErrClosed`.**
 
-5. **One name per concept.** Each field of `Settings` has a setter of the same name: `Workers` and `SetWorkers`, `BatchSize` and `SetBatchSize`. `Settings()` is the one way to read them.
+5. **One name per concept.** Each field of `Settings` has a setter of the same name: `Workers` and `SetWorkers`, `BatchSize` and `SetBatchSize`. `Settings()` is the one way to read them, and `Stats()` is the one way to read what the pool has done.
 
 6. **Hooks work the same everywhere.** A hook is a function registered with an `On` method. A hook is added to the ones already registered, hooks run in registration order, and a hook sees only what happens after it was registered.
 
@@ -259,7 +260,7 @@ defer stop()
 go live.Watch(ctx, source)
 ```
 
-Edit `app.json` and the pool adapts within a second:
+Edit `app.json` and the pool adapts right away:
 
 ```json
 {"greeting": "hello", "concurrency": 8, "chunk_size": 50}
@@ -267,7 +268,11 @@ Edit `app.json` and the pool adapts within a second:
 
 * The format is your choice. The decode function is any `func([]byte) (C, error)`: JSON, YAML, TOML, or your own. The library ships no decoder.
 
-* The file is read on the interval and decoded only when its bytes changed.
+* The file is read as soon as the operating system reports a change in its directory, and at least once per interval. The interval covers filesystems that report no changes, such as some network mounts.
+
+* A file replaced by renaming another one over it, or through a symbolic link as Kubernetes does, is picked up as well.
+
+* The file is decoded only when its bytes changed.
 
 * A file that cannot be read, decoded or validated is reported to the `OnError` hooks. The current config stays in place and watching continues.
 
@@ -276,6 +281,44 @@ Edit `app.json` and the pool adapts within a second:
 * `Watch` blocks until its context ends, so run it on its own goroutine.
 
 This example is compiled by `go test` but not run, because it needs a real `app.json`.
+
+### Reloading on a signal
+
+`NewChannelSource` fetches once at the start and again every time a channel delivers a value. The channel can carry anything; here it carries `SIGHUP`:
+
+```go
+content := `{"greeting": "hello", "concurrency": 1, "chunk_size": 1}`
+
+fetch := func(ctx context.Context) ([]byte, error) {
+    return []byte(content), nil
+}
+
+hangup := make(chan os.Signal, 1)
+signal.Notify(hangup, syscall.SIGHUP)
+
+source, err := laborunion.NewChannelSource(fetch, decodeAppConfig, hangup)
+if err != nil {
+    panic(err)
+}
+
+config, _ := source.Next(context.Background())
+fmt.Println(config.Greeting)
+
+content = `{"greeting": "goodbye", "concurrency": 1, "chunk_size": 1}`
+hangup <- syscall.SIGHUP
+
+config, _ = source.Next(context.Background())
+fmt.Println(config.Greeting)
+```
+
+Output:
+
+```
+hello
+goodbye
+```
+
+The example puts the signal on the channel itself; in a running program `kill -HUP` does that.
 
 ### Other sources
 
@@ -310,6 +353,8 @@ type Source[C any] interface {
 ```
 
 `Next` blocks until a new config is available, a read or decode attempt failed, or the context ends.
+
+One `Live` can be watched from several sources at once, each with its own `Watch`.
 
 
 ## Features
@@ -353,8 +398,10 @@ type Source[C any] interface {
     settings.QueueSize = 100
     settings.BatchSize = 20
     settings.BatchLinger = 50 * time.Millisecond
+    settings.BatchTimeout = time.Minute
     settings.Retries = 5
     settings.RetryBackoff = 20 * time.Millisecond
+    settings.RetryBackoffMax = time.Second
 
     fmt.Println(pool.Apply(settings))
 
@@ -494,9 +541,117 @@ type Source[C any] interface {
     succeeded: [a]
     ```
 
-    A failed batch gets up to 5 more attempts, with a random sleep of up to 20ms between attempts. The whole batch is retried, so the worker function should be safe to run twice on the same tasks.
+    A failed batch gets up to 5 more attempts. The sleep before the first retry is random, up to 20ms. That upper bound doubles with every further retry for as long as it stays within `RetryBackoffMax`. The whole batch is retried, so the worker function should be safe to run twice on the same tasks.
 
-7. Hooks for logging or other purposes.
+7. Errors that are not worth retrying.
+
+    ```go
+    attempts := 0
+
+    pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
+        attempts++
+        return laborunion.Permanent(errors.New("malformed task"))
+    })
+    pool.OnFailure(func(tasks []string, err error) {
+        fmt.Println("failed:", tasks, err)
+        fmt.Println("permanent:", errors.Is(err, laborunion.ErrPermanent))
+    })
+    pool.SetRetries(5)
+
+    pool.Submit(context.Background(), "a")
+    pool.Shutdown(context.Background())
+
+    fmt.Println("attempts:", attempts)
+    ```
+
+    Output:
+
+    ```
+    failed: [a] malformed task
+    permanent: true
+    attempts: 1
+    ```
+
+    An error made with `Permanent` fails at once, whatever the `Retries` setting. It keeps the message of the original error and matches it with `errors.Is`.
+
+8. Failing some tasks of a batch.
+
+    ```go
+    pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
+        failed := laborunion.TaskErrors{}
+        for i, task := range tasks {
+            if task == "bad" {
+                failed[i] = laborunion.Permanent(errors.New("cannot process"))
+            }
+        }
+        return failed
+    })
+    pool.OnSuccess(func(tasks []string) {
+        fmt.Println("succeeded:", tasks)
+    })
+    pool.OnFailure(func(tasks []string, err error) {
+        fmt.Println("failed:", tasks, err)
+    })
+    pool.SetWorkers(0)
+    pool.SetQueueSize(3)
+    pool.SetBatchSize(3)
+
+    pool.Submit(context.Background(), "a")
+    pool.Submit(context.Background(), "bad")
+    pool.Submit(context.Background(), "c")
+
+    pool.SetWorkers(1)
+    pool.Shutdown(context.Background())
+    ```
+
+    Output:
+
+    ```
+    succeeded: [a c]
+    failed: [bad] cannot process
+    ```
+
+    `TaskErrors` maps the index of a task in the batch to its error.
+
+    * Tasks that are not listed succeeded and go to the success hooks.
+
+    * Listed tasks are retried as a smaller batch, unless their error was made with `Permanent`.
+
+    * A listed task reaches the failure hooks on its own, with its own error.
+
+    * An empty `TaskErrors` means no task failed.
+
+    * An index outside the batch fails the whole batch with an error that wraps `laborunion.ErrInvalid`.
+
+9. A time limit per attempt.
+
+    ```go
+    pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
+        <-ctx.Done()
+        return ctx.Err()
+    })
+    pool.OnFailure(func(tasks []string, err error) {
+        fmt.Println("failed:", tasks, err)
+    })
+    pool.SetBatchTimeout(10 * time.Millisecond)
+    pool.SetRetries(0)
+
+    pool.Submit(context.Background(), "a")
+    pool.Shutdown(context.Background())
+
+    fmt.Println("timeouts:", pool.Stats().Timeouts)
+    ```
+
+    Output:
+
+    ```
+    failed: [a] context deadline exceeded
+    timeouts: 1
+    ```
+
+    When an attempt runs past `BatchTimeout`, the context passed to the worker function is cancelled. A worker function that returns is retried like any other failure. One that ignores its context keeps its worker busy, and shows up in `Stats().Overdue` until it returns.
+
+10. Hooks for logging or other purposes.
 
     ```go
     pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
@@ -530,9 +685,9 @@ type Source[C any] interface {
     failed: [bad] cannot process
     ```
 
-    Hooks run on the worker's goroutine. A panic inside a hook is not recovered.
+    Hooks run on the worker's goroutine, and the success and failure hooks receive the tasks whose outcome is final. A panic inside a hook is not recovered.
 
-8. Hooks for workers starting and stopping.
+11. Hooks for workers starting and stopping.
 
     ```go
     pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
@@ -561,7 +716,7 @@ type Source[C any] interface {
 
     Two workers start, not three: the pool's first worker started before the hook was registered.
 
-9. Panics in the worker function are recovered.
+12. Panics in the worker function are recovered.
 
     ```go
     pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
@@ -588,9 +743,9 @@ type Source[C any] interface {
 
     A panic is treated like any other failure, so it is retried first. `PanicError` also carries the stack.
 
-10. Waiting and shutting down.
+13. Waiting and shutting down.
 
-    `Wait` blocks until the queue is empty and no batch is being processed. The pool stays usable afterwards. Features 3 and 11 use it.
+    `Wait` blocks until the queue is empty and no batch is being processed. The pool stays usable afterwards. Features 3 and 14 use it.
 
     `Shutdown` stops accepting tasks, drains the queue and stops the workers. Its context limits how long the drain may take:
 
@@ -630,7 +785,7 @@ type Source[C any] interface {
 
     If there are no workers left to drain the queue, the queued tasks are reported the same way and `Shutdown` returns `laborunion.ErrAborted`.
 
-11. Inspecting a pool.
+14. Inspecting a pool.
 
     ```go
     pool, _ := laborunion.New(func(ctx context.Context, tasks []int) error {
@@ -642,11 +797,14 @@ type Source[C any] interface {
     for i := range 3 {
         pool.Submit(context.Background(), i)
     }
-    fmt.Println(pool.Queued(), pool.InFlight(), pool.Settings().Workers)
+    stats := pool.Stats()
+    fmt.Println(stats.Submitted, stats.Queued, stats.Succeeded)
 
     pool.SetWorkers(1)
     pool.Wait(context.Background())
-    fmt.Println(pool.Queued(), pool.InFlight(), pool.Settings().Workers)
+
+    stats = pool.Stats()
+    fmt.Println(stats.Submitted, stats.Queued, stats.Succeeded)
 
     pool.Shutdown(context.Background())
     ```
@@ -654,11 +812,27 @@ type Source[C any] interface {
     Output:
 
     ```
-    3 0 0
-    0 0 1
+    3 3 0
+    3 0 3
     ```
 
-    `Queued` is the number of tasks waiting, `InFlight` is the number being processed, and `Settings` returns all current settings.
+    `Stats()` returns a snapshot:
+
+    | Field | Counts | Meaning |
+    |---|---|---|
+    | `Submitted` | tasks | accepted by `Submit` and `TrySubmit` |
+    | `Succeeded` | tasks | reported to the success hooks |
+    | `Failed` | tasks | reported to the failure hooks |
+    | `Aborted` | tasks | the part of `Failed` that `Shutdown` gave up on while still queued |
+    | `Retries` | attempts | additional attempts made after a failed one |
+    | `Panics` | attempts | attempts in which the worker function panicked |
+    | `Timeouts` | attempts | finished attempts that ran past `BatchTimeout` |
+    | `Queued` | tasks, now | waiting in the queue |
+    | `InFlight` | tasks, now | taken from the queue, batch not finished |
+    | `Workers` | workers, now | currently running |
+    | `Overdue` | workers, now | worker function still running after its `BatchTimeout` |
+
+    At any moment `Submitted` equals `Succeeded` + `Failed` + `Queued` + `InFlight`. A batch is counted when it finishes, after its hooks have run.
 
 
 ## Settings
@@ -669,10 +843,12 @@ type Source[C any] interface {
 | `QueueSize` | `SetQueueSize` | 1 | 1 or more | not allowed |
 | `BatchSize` | `SetBatchSize` | 1 | 1 or more | not allowed |
 | `BatchLinger` | `SetBatchLinger` | 100ms | 0 or more | partial batches are processed immediately |
+| `BatchTimeout` | `SetBatchTimeout` | 0 | 0 or more | an attempt has no time limit |
 | `Retries` | `SetRetries` | 3 | 0 or more | a failed batch is not retried |
 | `RetryBackoff` | `SetRetryBackoff` | 5ms | 0 or more | no sleep between attempts |
+| `RetryBackoffMax` | `SetRetryBackoffMax` | 1s | 0 or more | the sleep does not grow between retries |
 
-`Apply` sets all six at once and `Settings()` reads them.
+`Apply` sets all eight at once and `Settings()` reads them.
 
 
 ## Errors
@@ -708,6 +884,10 @@ laborunion: pool is closed
 * `laborunion.ErrFull`: `TrySubmit` found no room in the queue.
 
 * `laborunion.ErrAborted`: a task was still queued when `Shutdown` gave up on it.
+
+* `laborunion.ErrPermanent`: matches an error made with `laborunion.Permanent`.
+
+* `laborunion.TaskErrors`: returned by a worker function to fail some tasks of a batch.
 
 * `*laborunion.PanicError`: the worker function panicked.
 
@@ -750,7 +930,7 @@ What the numbers say:
 
 These figures are a rough guide for other machines. To reproduce them:
 
-```
+```sh
 go test -run '^$' -bench . -benchmem -count=5
 ```
 

@@ -291,7 +291,7 @@ func (p *Pool[T]) OnBatch(f func(batch []T)) error {
 	return nil
 }
 
-// OnSuccess registers a hook to be executed when a batch finished successfully.
+// OnSuccess registers a hook to be executed with the tasks that succeeded.
 func (p *Pool[T]) OnSuccess(f func(batch []T)) error {
 	if f == nil {
 		return errNilHook()
@@ -308,7 +308,8 @@ func (p *Pool[T]) OnSuccess(f func(batch []T)) error {
 	return nil
 }
 
-// OnFailure registers a hook to be executed when a batch failed for good.
+// OnFailure registers a hook to be executed with the tasks that failed for
+// good, and the error they failed with.
 func (p *Pool[T]) OnFailure(f func(batch []T, err error)) error {
 	if f == nil {
 		return errNilHook()

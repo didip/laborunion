@@ -124,6 +124,9 @@ type Stats struct {
 	// Panics is the number of attempts in which the worker function panicked.
 	Panics int64
 
+	// Timeouts is the number of finished attempts that ran past BatchTimeout.
+	Timeouts int64
+
 	// Queued is the number of tasks waiting in the queue.
 	Queued int
 
@@ -132,6 +135,11 @@ type Stats struct {
 
 	// Workers is the number of workers currently running.
 	Workers int
+
+	// Overdue is the number of workers whose worker function is still running
+	// after its BatchTimeout passed. A worker function that ignores its context
+	// keeps its worker in this state until it returns.
+	Overdue int
 }
 
 // Settings is the complete set of values that can be changed while a pool is running.
@@ -148,6 +156,10 @@ type Settings struct {
 	// BatchLinger is how long a worker waits for a batch to fill up before
 	// processing a partial one. Zero means partial batches are processed immediately.
 	BatchLinger time.Duration
+
+	// BatchTimeout is how long one attempt of a batch may take before the context
+	// passed to the worker function is cancelled. Zero means no limit.
+	BatchTimeout time.Duration
 
 	// Retries is how many additional attempts a failed batch gets.
 	Retries int
@@ -188,6 +200,9 @@ func (s Settings) Validate() error {
 	}
 	if s.BatchLinger < 0 {
 		return fmt.Errorf("%w: batch linger must not be negative, got %v", ErrInvalid, s.BatchLinger)
+	}
+	if s.BatchTimeout < 0 {
+		return fmt.Errorf("%w: batch timeout must not be negative, got %v", ErrInvalid, s.BatchTimeout)
 	}
 	if s.Retries < 0 {
 		return fmt.Errorf("%w: retries must not be negative, got %d", ErrInvalid, s.Retries)

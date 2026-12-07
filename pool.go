@@ -32,6 +32,7 @@ type Pool[T any] struct {
 
 	queue    []T
 	inFlight int
+	overdue  int
 	stats    Stats
 
 	running int
@@ -231,6 +232,13 @@ func (p *Pool[T]) SetBatchLinger(d time.Duration) error {
 	return p.update(func(s *Settings) { s.BatchLinger = d })
 }
 
+// SetBatchTimeout sets how long one attempt of a batch may take before the
+// context passed to the worker function is cancelled. Zero means no limit.
+// A batch that already started keeps the timeout it started with.
+func (p *Pool[T]) SetBatchTimeout(d time.Duration) error {
+	return p.update(func(s *Settings) { s.BatchTimeout = d })
+}
+
 // SetRetries sets how many additional attempts a failed batch gets.
 func (p *Pool[T]) SetRetries(n int) error {
 	return p.update(func(s *Settings) { s.Retries = n })
@@ -361,6 +369,7 @@ func (p *Pool[T]) Stats() Stats {
 	s.Queued = len(p.queue)
 	s.InFlight = p.inFlight
 	s.Workers = p.live
+	s.Overdue = p.overdue
 
 	return s
 }
@@ -445,11 +454,13 @@ type job[T any] struct {
 	onBatch   []func(batch []T)
 	onSuccess []func(batch []T)
 	onFailure []func(batch []T, err error)
+	timeout   time.Duration
 
 	succeeded int
 	failed    int
 	retries   int
 	panics    int
+	timeouts  int
 }
 
 func (p *Pool[T]) run(onWorkerStart []func()) {
@@ -473,6 +484,7 @@ func (p *Pool[T]) run(onWorkerStart []func()) {
 		p.stats.Failed += int64(j.failed)
 		p.stats.Retries += int64(j.retries)
 		p.stats.Panics += int64(j.panics)
+		p.stats.Timeouts += int64(j.timeouts)
 		p.inFlight -= len(j.batch)
 		if len(p.queue) == 0 && p.inFlight == 0 {
 			p.idle.Broadcast()
@@ -564,6 +576,7 @@ func (p *Pool[T]) take() job[T] {
 		onBatch:   p.onBatch,
 		onSuccess: p.onSuccess,
 		onFailure: p.onFailure,
+		timeout:   p.settings.BatchTimeout,
 	}
 }
 
@@ -595,6 +608,25 @@ func (p *Pool[T]) process(j *job[T]) {
 }
 
 func (p *Pool[T]) attempt(j *job[T], batch []T) (err error) {
+	ctx := p.ctx
+
+	if j.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(p.ctx, j.timeout)
+		defer cancel()
+
+		w := &overrun{}
+		stop := context.AfterFunc(ctx, func() { p.overran(ctx, w) })
+		defer func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				j.timeouts++
+			}
+			if !stop() {
+				p.returned(w)
+			}
+		}()
+	}
+
 	defer func() {
 		if r := recover(); r != nil {
 			j.panics++
@@ -602,7 +634,36 @@ func (p *Pool[T]) attempt(j *job[T], batch []T) (err error) {
 		}
 	}()
 
-	return j.worker(p.ctx, batch)
+	return j.worker(ctx, batch)
+}
+
+type overrun struct {
+	returned bool
+	counted  bool
+}
+
+func (p *Pool[T]) overran(ctx context.Context, w *overrun) {
+	if ctx.Err() != context.DeadlineExceeded {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !w.returned {
+		p.overdue++
+		w.counted = true
+	}
+}
+
+func (p *Pool[T]) returned(w *overrun) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	w.returned = true
+	if w.counted {
+		p.overdue--
+	}
 }
 
 func (j *job[T]) settle(pending []T, err error) ([]T, []error) {

@@ -205,6 +205,7 @@ func ExamplePool_Apply() {
 	settings.QueueSize = 100
 	settings.BatchSize = 20
 	settings.BatchLinger = 50 * time.Millisecond
+	settings.BatchTimeout = time.Minute
 	settings.Retries = 5
 	settings.RetryBackoff = 20 * time.Millisecond
 	settings.RetryBackoffMax = time.Second
@@ -370,6 +371,27 @@ func ExampleTaskErrors() {
 	// Output:
 	// succeeded: [a c]
 	// failed: [bad] cannot process
+}
+
+func ExamplePool_SetBatchTimeout() {
+	pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	pool.OnFailure(func(tasks []string, err error) {
+		fmt.Println("failed:", tasks, err)
+	})
+	pool.SetBatchTimeout(10 * time.Millisecond)
+	pool.SetRetries(0)
+
+	pool.Submit(context.Background(), "a")
+	pool.Shutdown(context.Background())
+
+	fmt.Println("timeouts:", pool.Stats().Timeouts)
+
+	// Output:
+	// failed: [a] context deadline exceeded
+	// timeouts: 1
 }
 
 func ExamplePool_OnFailure() {

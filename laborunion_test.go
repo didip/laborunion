@@ -103,6 +103,7 @@ func Test_SettingsValidate(t *testing.T) {
 		"zero queue size":        func(s *Settings) { s.QueueSize = 0 },
 		"zero batch size":        func(s *Settings) { s.BatchSize = 0 },
 		"negative batch linger":  func(s *Settings) { s.BatchLinger = -time.Second },
+		"negative batch timeout": func(s *Settings) { s.BatchTimeout = -time.Second },
 		"negative retries":       func(s *Settings) { s.Retries = -1 },
 		"negative retry backoff": func(s *Settings) { s.RetryBackoff = -time.Second },
 		"negative backoff max":   func(s *Settings) { s.RetryBackoffMax = -time.Second },

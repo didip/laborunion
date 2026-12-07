@@ -388,6 +388,7 @@ func Test_InvalidArgumentsAreRejected(t *testing.T) {
 			"SetQueueSize(0)":        p.SetQueueSize(0),
 			"SetBatchSize(0)":        p.SetBatchSize(0),
 			"SetBatchLinger(-1s)":    p.SetBatchLinger(-time.Second),
+			"SetBatchTimeout(-1)":    p.SetBatchTimeout(-time.Second),
 			"SetRetries(-1)":         p.SetRetries(-1),
 			"SetRetryBackoff(-1)":    p.SetRetryBackoff(-time.Second),
 			"SetRetryBackoffMax(-1)": p.SetRetryBackoffMax(-time.Second),
@@ -420,6 +421,7 @@ func Test_ApplyReplacesAllSettings(t *testing.T) {
 			QueueSize:       40,
 			BatchSize:       7,
 			BatchLinger:     time.Second,
+			BatchTimeout:    time.Minute,
 			Retries:         9,
 			RetryBackoff:    time.Minute,
 			RetryBackoffMax: time.Hour,
@@ -460,6 +462,7 @@ func Test_SettersMatchApply(t *testing.T) {
 		bySetters.SetQueueSize(40)
 		bySetters.SetBatchSize(7)
 		bySetters.SetBatchLinger(time.Second)
+		bySetters.SetBatchTimeout(time.Minute)
 		bySetters.SetRetries(9)
 		bySetters.SetRetryBackoff(time.Minute)
 		bySetters.SetRetryBackoffMax(time.Hour)
@@ -470,6 +473,7 @@ func Test_SettersMatchApply(t *testing.T) {
 			QueueSize:       40,
 			BatchSize:       7,
 			BatchLinger:     time.Second,
+			BatchTimeout:    time.Minute,
 			Retries:         9,
 			RetryBackoff:    time.Minute,
 			RetryBackoffMax: time.Hour,
@@ -711,6 +715,68 @@ func Test_InvalidTaskErrorsFailTheBatch(t *testing.T) {
 	})
 }
 
+func Test_BatchTimeoutCancelsTheAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := make(chan error, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- err })
+		p.SetBatchTimeout(time.Second)
+		p.SetRetries(1)
+		p.SetRetryBackoff(0)
+
+		start := time.Now()
+		p.Submit(t.Context(), 1)
+
+		if err := <-failed; err != context.DeadlineExceeded {
+			t.Fatalf("Expected context.DeadlineExceeded. Got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 2*time.Second {
+			t.Fatalf("Expected 2 attempts of 1s each. Got: %v", elapsed)
+		}
+
+		p.Wait(t.Context())
+		synctest.Wait()
+
+		want := Stats{Submitted: 1, Failed: 1, Retries: 1, Timeouts: 2, Workers: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+	})
+}
+
+func Test_StuckWorkerIsReportedAsOverdue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-release
+			return nil
+		})
+		p.SetBatchTimeout(time.Second)
+
+		p.Submit(t.Context(), 1)
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		want := Stats{Submitted: 1, InFlight: 1, Workers: 1, Overdue: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+
+		close(release)
+		p.Wait(t.Context())
+
+		want = Stats{Submitted: 1, Succeeded: 1, Timeouts: 1, Workers: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+	})
+}
+
 func Test_NoSleepAfterFinalAttempt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failed := make(chan struct{}, 1)
@@ -846,6 +912,7 @@ func Test_ClosedPoolRejectsEveryChange(t *testing.T) {
 			"SetQueueSize":       p.SetQueueSize(1),
 			"SetBatchSize":       p.SetBatchSize(1),
 			"SetBatchLinger":     p.SetBatchLinger(0),
+			"SetBatchTimeout":    p.SetBatchTimeout(0),
 			"SetRetries":         p.SetRetries(0),
 			"SetRetryBackoff":    p.SetRetryBackoff(0),
 			"SetRetryBackoffMax": p.SetRetryBackoffMax(0),

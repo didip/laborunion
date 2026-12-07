@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/didip/laborunion"
@@ -149,6 +152,35 @@ func ExampleNewPollSource() {
 
 	// Output:
 	// {Greeting:hi Concurrency:3 ChunkSize:5} <nil>
+}
+
+func ExampleNewChannelSource() {
+	content := `{"greeting": "hello", "concurrency": 1, "chunk_size": 1}`
+
+	fetch := func(ctx context.Context) ([]byte, error) {
+		return []byte(content), nil
+	}
+
+	hangup := make(chan os.Signal, 1)
+	signal.Notify(hangup, syscall.SIGHUP)
+
+	source, err := laborunion.NewChannelSource(fetch, decodeAppConfig, hangup)
+	if err != nil {
+		panic(err)
+	}
+
+	config, _ := source.Next(context.Background())
+	fmt.Println(config.Greeting)
+
+	content = `{"greeting": "goodbye", "concurrency": 1, "chunk_size": 1}`
+	hangup <- syscall.SIGHUP
+
+	config, _ = source.Next(context.Background())
+	fmt.Println(config.Greeting)
+
+	// Output:
+	// hello
+	// goodbye
 }
 
 func ExampleLive_OnValidate() {

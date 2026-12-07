@@ -3,6 +3,8 @@ package laborunion
 import (
 	"context"
 	"errors"
+	"math"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -127,5 +129,43 @@ func Test_SettingsValidate(t *testing.T) {
 
 	if err := zeroes.Validate(); err != nil {
 		t.Errorf("Expected zero workers, linger, retries and backoffs to be valid. Got: %v", err)
+	}
+}
+
+func Test_BackoffBoundDoesNotOverflow(t *testing.T) {
+	s := DefaultSettings()
+	s.RetryBackoff = 1
+	s.RetryBackoffMax = math.MaxInt64
+
+	if got := backoffBound(s, 1000); got <= 0 {
+		t.Errorf("Expected a positive bound after many doublings. Got: %v", got)
+	}
+
+	s.RetryBackoff = math.MaxInt64/2 + 1
+
+	if got := backoffBound(s, 1000); got != s.RetryBackoff {
+		t.Errorf("Expected the bound to stay at %v. Got: %v", s.RetryBackoff, got)
+	}
+}
+
+func Test_ValidateNamesTheSetting(t *testing.T) {
+	invalid := map[string]func(*Settings){
+		"workers":           func(s *Settings) { s.Workers = -1 },
+		"queue size":        func(s *Settings) { s.QueueSize = 0 },
+		"batch size":        func(s *Settings) { s.BatchSize = 0 },
+		"batch linger":      func(s *Settings) { s.BatchLinger = -1 },
+		"batch timeout":     func(s *Settings) { s.BatchTimeout = -1 },
+		"retries":           func(s *Settings) { s.Retries = -1 },
+		"retry backoff":     func(s *Settings) { s.RetryBackoff = -1 },
+		"retry backoff max": func(s *Settings) { s.RetryBackoffMax = -1 },
+	}
+
+	for name, change := range invalid {
+		s := DefaultSettings()
+		change(&s)
+
+		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("Expected the error to name %v. Got: %v", name, err)
+		}
 	}
 }

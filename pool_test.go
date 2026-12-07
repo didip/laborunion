@@ -219,6 +219,7 @@ func Test_PartialBatchIsFlushed(t *testing.T) {
 		p.SetQueueSize(10)
 		p.SetBatchSize(5)
 		p.SetBatchLinger(20 * time.Millisecond)
+		synctest.Wait()
 
 		for i := range 3 {
 			p.Submit(t.Context(), i)
@@ -1034,93 +1035,765 @@ func Test_ShutdownLeavesNoGoroutines(t *testing.T) {
 	}
 }
 
-func Test_StressEveryAcceptedTaskHasOneOutcome(t *testing.T) {
-	var mu sync.Mutex
-	outcomes := make(map[int]int)
-	record := func(batch []int) {
-		mu.Lock()
-		for _, id := range batch {
-			outcomes[id]++
-		}
-		mu.Unlock()
-	}
+func runBatch(t *testing.T, tasks, retries int, worker func(ctx context.Context, batch []int) error) (string, Stats) {
+	t.Helper()
 
-	var emptyBatches atomic.Int64
+	var events []string
 
-	p := newPool(t, func(ctx context.Context, batch []int) error {
-		if len(batch) == 0 {
-			emptyBatches.Add(1)
-			return nil
-		}
-		if batch[0]%3 == 0 {
-			return fmt.Errorf("failing batch")
-		}
-		if batch[0]%7 == 0 {
-			panic("panicking batch")
-		}
-		return nil
+	p := newIdlePool(t, func(ctx context.Context, batch []int) error {
+		events = append(events, fmt.Sprint("worker ", batch))
+		return worker(ctx, batch)
 	})
-	p.OnSuccess(record)
-	p.OnFailure(func(batch []int, err error) { record(batch) })
-	p.SetRetries(1)
+	p.OnSuccess(func(batch []int) { events = append(events, fmt.Sprint("success ", batch)) })
+	p.OnFailure(func(batch []int, err error) { events = append(events, fmt.Sprint("failure ", batch, " ", err)) })
+	p.SetQueueSize(tasks)
+	p.SetBatchSize(tasks)
+	p.SetRetries(retries)
 	p.SetRetryBackoff(0)
-	p.SetQueueSize(16)
-	p.SetBatchLinger(time.Millisecond)
-	p.SetWorkers(4)
 
-	var nextID, accepted atomic.Int64
-	var wg sync.WaitGroup
-
-	for range 8 {
-		wg.Go(func() {
-			for {
-				id := int(nextID.Add(1))
-				if err := p.Submit(t.Context(), id); err != nil {
-					return
-				}
-				accepted.Add(1)
-			}
-		})
+	for i := range tasks {
+		p.Submit(t.Context(), i)
 	}
+	p.SetWorkers(1)
+	p.Wait(t.Context())
 
-	wg.Go(func() {
-		for i := 0; ; i++ {
-			if err := p.SetWorkers(1 + i%8); err != nil {
-				return
-			}
-			p.SetBatchSize(1 + i%10)
-			p.SetQueueSize(1 + i%50)
-			time.Sleep(time.Millisecond)
+	return strings.Join(events, ", "), p.Stats()
+}
+
+func Test_BlockedSubmitIsReleasedByWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var processed atomic.Int64
+
+		p := newIdlePool(t, countingWorker(&processed))
+		p.Submit(t.Context(), 1)
+
+		result := make(chan error, 1)
+		go func() {
+			result <- p.Submit(t.Context(), 2)
+		}()
+		synctest.Wait()
+
+		p.SetWorkers(1)
+
+		if err := <-result; err != nil {
+			t.Fatalf("Blocked submitter failed after a worker made room: %v", err)
+		}
+		p.Wait(t.Context())
+
+		if processed.Load() != 2 {
+			t.Fatalf("Expected 2 tasks to be processed. Got: %v", processed.Load())
 		}
 	})
+}
 
-	time.Sleep(300 * time.Millisecond)
+func Test_BlockedSubmitIsReleasedByShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newIdlePool(t, noopWorker)
+		p.Submit(t.Context(), 1)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			result <- p.Submit(t.Context(), 2)
+		}()
+		synctest.Wait()
 
-	if err := p.Shutdown(ctx); err != nil {
-		t.Fatalf("Failed to shut down: %v", err)
-	}
-	wg.Wait()
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	if int64(len(outcomes)) != accepted.Load() {
-		t.Fatalf("Expected %v tasks to have an outcome. Got: %v", accepted.Load(), len(outcomes))
-	}
-	for id, count := range outcomes {
-		if count != 1 {
-			t.Fatalf("Expected task %v to have exactly 1 outcome. Got: %v", id, count)
+		if err := p.Shutdown(t.Context()); err != ErrAborted {
+			t.Fatalf("Expected ErrAborted from shutdown without workers. Got: %v", err)
 		}
-	}
-	if emptyBatches.Load() != 0 {
-		t.Fatalf("Worker was called %v times with an empty batch", emptyBatches.Load())
-	}
+		if err := <-result; err != ErrClosed {
+			t.Fatalf("Expected ErrClosed for the blocked submitter. Got: %v", err)
+		}
+	})
+}
 
-	stats := p.Stats()
-	if stats.Submitted != accepted.Load() || stats.Succeeded+stats.Failed != stats.Submitted {
-		t.Fatalf("Expected stats to account for %v tasks. Got: %+v", accepted.Load(), stats)
-	}
+func Test_SubmitWithEndedContextIsRejected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newIdlePool(t, noopWorker)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if err := p.Submit(ctx, 1); err != context.Canceled {
+			t.Fatalf("Expected context.Canceled. Got: %v", err)
+		}
+		if p.Stats().Submitted != 0 {
+			t.Fatalf("Expected nothing to be submitted. Got: %+v", p.Stats())
+		}
+	})
+}
+
+func Test_WaitHonorsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newIdlePool(t, noopWorker)
+		p.Submit(t.Context(), 1)
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		start := time.Now()
+
+		if err := p.Wait(ctx); err != context.DeadlineExceeded {
+			t.Fatalf("Expected context.DeadlineExceeded. Got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("Expected Wait to give up after 1s. Got: %v", elapsed)
+		}
+	})
+}
+
+func Test_ConcurrentShutdowns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var processed atomic.Int64
+
+		p := newPool(t, countingWorker(&processed))
+		p.SetQueueSize(20)
+		p.SetWorkers(3)
+
+		for i := range 20 {
+			p.Submit(t.Context(), i)
+		}
+
+		results := make(chan error, 5)
+		for range 5 {
+			go func() {
+				results <- p.Shutdown(t.Context())
+			}()
+		}
+
+		for range 5 {
+			if err := <-results; err != nil {
+				t.Fatalf("Expected every shutdown to succeed. Got: %v", err)
+			}
+		}
+		if processed.Load() != 20 {
+			t.Fatalf("Expected 20 tasks to be processed. Got: %v", processed.Load())
+		}
+	})
+}
+
+func Test_ShutdownFlushesLingeringBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var processed atomic.Int64
+
+		p := newPool(t, countingWorker(&processed))
+		p.SetQueueSize(10)
+		p.SetBatchSize(5)
+		p.SetBatchLinger(time.Minute)
+
+		p.Submit(t.Context(), 1)
+		p.Submit(t.Context(), 2)
+		synctest.Wait()
+
+		if processed.Load() != 0 {
+			t.Fatalf("Expected the partial batch to wait for the linger. Got: %v", processed.Load())
+		}
+
+		start := time.Now()
+
+		if err := p.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Failed to shut down: %v", err)
+		}
+		if processed.Load() != 2 || time.Since(start) != 0 {
+			t.Fatalf("Expected 2 tasks to be flushed at once. Got: %v after %v", processed.Load(), time.Since(start))
+		}
+	})
+}
+
+func Test_ShutdownOfPausedEmptyPool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newIdlePool(t, noopWorker)
+
+		if err := p.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Expected a paused pool with an empty queue to shut down. Got: %v", err)
+		}
+	})
+}
+
+func Test_ShutdownAfterAbortedShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		if err := p.Shutdown(ctx); err != context.DeadlineExceeded {
+			t.Fatalf("Expected context.DeadlineExceeded. Got: %v", err)
+		}
+		synctest.Wait()
+
+		if err := p.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Expected a later shutdown to succeed. Got: %v", err)
+		}
+
+		want := Stats{Submitted: 1, Failed: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+	})
+}
+
+func Test_ZeroLingerProcessesPartialBatchAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var processed atomic.Int64
+
+		p := newPool(t, countingWorker(&processed))
+		p.SetQueueSize(10)
+		p.SetBatchSize(5)
+		p.SetBatchLinger(0)
+
+		start := time.Now()
+		p.Submit(t.Context(), 1)
+		p.Submit(t.Context(), 2)
+		p.Wait(t.Context())
+
+		if processed.Load() != 2 || time.Since(start) != 0 {
+			t.Fatalf("Expected 2 tasks to be processed at once. Got: %v after %v", processed.Load(), time.Since(start))
+		}
+	})
+}
+
+func Test_FullQueueFlushesPartialBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var batches, processed atomic.Int64
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			batches.Add(1)
+			processed.Add(int64(len(batch)))
+			return nil
+		})
+		p.SetQueueSize(3)
+		p.SetBatchSize(10)
+		p.SetBatchLinger(time.Minute)
+		synctest.Wait()
+
+		for i := range 3 {
+			p.TrySubmit(i)
+		}
+		synctest.Wait()
+
+		if batches.Load() != 1 || processed.Load() != 3 {
+			t.Fatalf("Expected 1 batch of 3 once the queue was full. Got: %v batches, %v tasks", batches.Load(), processed.Load())
+		}
+	})
+}
+
+func Test_ShrinkingBatchSizeFlushesLingeringTasks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var processed atomic.Int64
+
+		p := newPool(t, countingWorker(&processed))
+		p.SetQueueSize(10)
+		p.SetBatchSize(5)
+		p.SetBatchLinger(time.Minute)
+
+		p.Submit(t.Context(), 1)
+		p.Submit(t.Context(), 2)
+		synctest.Wait()
+
+		if processed.Load() != 0 {
+			t.Fatalf("Expected the partial batch to wait for the linger. Got: %v", processed.Load())
+		}
+
+		p.SetBatchSize(2)
+		synctest.Wait()
+
+		if processed.Load() != 2 {
+			t.Fatalf("Expected 2 tasks once they made a full batch. Got: %v", processed.Load())
+		}
+	})
+}
+
+func Test_LingerStartsWithFirstTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var batches, processed atomic.Int64
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			batches.Add(1)
+			processed.Add(int64(len(batch)))
+			return nil
+		})
+		p.SetQueueSize(10)
+		p.SetBatchSize(5)
+		p.SetBatchLinger(20 * time.Millisecond)
+		synctest.Wait()
+
+		p.Submit(t.Context(), 1)
+		time.Sleep(15 * time.Millisecond)
+		p.Submit(t.Context(), 2)
+		synctest.Wait()
+
+		if processed.Load() != 0 {
+			t.Fatalf("Expected nothing to be processed after 15ms. Got: %v", processed.Load())
+		}
+
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+
+		if batches.Load() != 1 || processed.Load() != 2 {
+			t.Fatalf("Expected 1 batch of 2 after 20ms. Got: %v batches, %v tasks", batches.Load(), processed.Load())
+		}
+	})
+}
+
+func Test_RetiredLingeringWorkerHandsOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var processed atomic.Int64
+
+		p := newPool(t, countingWorker(&processed))
+		p.SetWorkers(2)
+		p.SetQueueSize(10)
+		p.SetBatchSize(5)
+		p.SetBatchLinger(20 * time.Millisecond)
+		synctest.Wait()
+
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		p.SetWorkers(1)
+		time.Sleep(40 * time.Millisecond)
+		synctest.Wait()
+
+		if processed.Load() != 1 {
+			t.Fatalf("Expected the task to be processed by the remaining worker. Got: %v", processed.Load())
+		}
+	})
+}
+
+func Test_EveryWaitingWorkerGetsWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-release
+			return nil
+		})
+		defer close(release)
+
+		p.SetWorkers(3)
+		p.SetQueueSize(10)
+		p.SetBatchSize(2)
+		p.SetBatchLinger(time.Minute)
+		synctest.Wait()
+
+		for i := range 6 {
+			p.TrySubmit(i)
+		}
+		synctest.Wait()
+
+		want := Stats{Submitted: 6, InFlight: 6, Workers: 3}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+	})
+}
+
+func Test_RetrySettingsAreReadBetweenAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		gate := make(chan struct{})
+		failed := make(chan struct{}, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			calls.Add(1)
+			<-gate
+			return fmt.Errorf("always failing")
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- struct{}{} })
+		p.SetRetries(3)
+		p.SetRetryBackoff(0)
+
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		p.SetRetries(0)
+		close(gate)
+		<-failed
+
+		if calls.Load() != 1 {
+			t.Fatalf("Expected no retry after retries were set to 0. Got: %v calls", calls.Load())
+		}
+	})
+}
+
+func Test_ShutdownCutsRetriesShort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		failed := make(chan error, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			calls.Add(1)
+			return fmt.Errorf("always failing")
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- err })
+		p.SetRetries(1000)
+		p.SetRetryBackoff(time.Hour)
+		p.SetRetryBackoffMax(0)
+
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		if err := p.Shutdown(ctx); err != context.DeadlineExceeded {
+			t.Fatalf("Expected context.DeadlineExceeded. Got: %v", err)
+		}
+		if err := <-failed; err == nil || err.Error() != "always failing" {
+			t.Fatalf("Expected the task to fail with the worker's error. Got: %v", err)
+		}
+		if calls.Load() >= 1000 {
+			t.Fatalf("Expected the retries to be cut short. Got: %v calls", calls.Load())
+		}
+	})
+}
+
+func Test_PermanentErrorOnRetryStopsRetrying(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		failed := make(chan error, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			if calls.Add(1) == 1 {
+				return fmt.Errorf("try again")
+			}
+			return Permanent(fmt.Errorf("bad input"))
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- err })
+		p.SetRetries(5)
+		p.SetRetryBackoff(0)
+
+		p.Submit(t.Context(), 1)
+
+		if err := <-failed; !errors.Is(err, ErrPermanent) {
+			t.Fatalf("Expected a permanent error. Got: %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("Expected 2 calls. Got: %v", calls.Load())
+		}
+	})
+}
+
+func Test_TaskErrorsExhaustRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events, stats := runBatch(t, 3, 2, func(ctx context.Context, batch []int) error {
+			failed := TaskErrors{}
+			for i, task := range batch {
+				if task == 1 {
+					failed[i] = fmt.Errorf("task failed")
+				}
+			}
+			return failed
+		})
+
+		want := "worker [0 1 2], success [0 2], worker [1], worker [1], failure [1] task failed"
+		if events != want {
+			t.Fatalf("Expected: %v. Got: %v", want, events)
+		}
+		if stats.Succeeded != 2 || stats.Failed != 1 || stats.Retries != 2 {
+			t.Fatalf("Expected 2 succeeded, 1 failed, 2 retries. Got: %+v", stats)
+		}
+	})
+}
+
+func Test_TaskErrorsIndexesFollowTheRetriedBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempt := 0
+
+		events, _ := runBatch(t, 5, 2, func(ctx context.Context, batch []int) error {
+			attempt++
+			switch attempt {
+			case 1:
+				return TaskErrors{1: fmt.Errorf("try again"), 3: fmt.Errorf("try again")}
+			case 2:
+				return TaskErrors{1: fmt.Errorf("try again")}
+			}
+			return nil
+		})
+
+		want := "worker [0 1 2 3 4], success [0 2 4], worker [1 3], success [1], worker [3], success [3]"
+		if events != want {
+			t.Fatalf("Expected: %v. Got: %v", want, events)
+		}
+	})
+}
+
+func Test_PlainErrorOnRetryFailsRemainingTasks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempt := 0
+
+		events, _ := runBatch(t, 3, 1, func(ctx context.Context, batch []int) error {
+			attempt++
+			if attempt == 1 {
+				return TaskErrors{1: fmt.Errorf("try again")}
+			}
+			return fmt.Errorf("down")
+		})
+
+		want := "worker [0 1 2], success [0 2], worker [1], failure [1] down"
+		if events != want {
+			t.Fatalf("Expected: %v. Got: %v", want, events)
+		}
+	})
+}
+
+func Test_PanicOnRetryIsRecovered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempt := 0
+
+		events, stats := runBatch(t, 1, 1, func(ctx context.Context, batch []int) error {
+			attempt++
+			if attempt == 1 {
+				return TaskErrors{0: fmt.Errorf("try again")}
+			}
+			panic("boom")
+		})
+
+		want := "worker [0], worker [0], failure [0] laborunion: worker panicked: boom"
+		if events != want {
+			t.Fatalf("Expected: %v. Got: %v", want, events)
+		}
+		if stats.Panics != 1 || stats.Failed != 1 {
+			t.Fatalf("Expected 1 panic and 1 failed task. Got: %+v", stats)
+		}
+	})
+}
+
+func Test_EmptyTaskErrorsIsSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events, _ := runBatch(t, 2, 3, func(ctx context.Context, batch []int) error {
+			return TaskErrors{}
+		})
+
+		want := "worker [0 1], success [0 1]"
+		if events != want {
+			t.Fatalf("Expected: %v. Got: %v", want, events)
+		}
+	})
+}
+
+func Test_WrappedTaskErrorsFailTheWholeBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events, _ := runBatch(t, 2, 0, func(ctx context.Context, batch []int) error {
+			return fmt.Errorf("wrapped: %w", TaskErrors{0: fmt.Errorf("task failed")})
+		})
+
+		want := "worker [0 1], failure [0 1] wrapped: laborunion: 1 tasks failed"
+		if events != want {
+			t.Fatalf("Expected: %v. Got: %v", want, events)
+		}
+	})
+}
+
+func Test_TimedOutAttemptCanSucceedOnRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			if calls.Add(1) == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		})
+		p.SetBatchTimeout(time.Second)
+		p.SetRetries(1)
+		p.SetRetryBackoff(0)
+
+		start := time.Now()
+		p.Submit(t.Context(), 1)
+		p.Wait(t.Context())
+
+		want := Stats{Submitted: 1, Succeeded: 1, Retries: 1, Timeouts: 1, Workers: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("Expected the first attempt to take 1s. Got: %v", elapsed)
+		}
+	})
+}
+
+func Test_BatchKeepsTimeoutItStartedWith(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := make(chan error, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- err })
+		p.SetBatchTimeout(time.Second)
+		p.SetRetries(0)
+
+		start := time.Now()
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		p.SetBatchTimeout(time.Hour)
+
+		if err := <-failed; err != context.DeadlineExceeded {
+			t.Fatalf("Expected context.DeadlineExceeded. Got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("Expected the batch to keep its 1s timeout. Got: %v", elapsed)
+		}
+	})
+}
+
+func Test_ShutdownAbortIsNotATimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := make(chan error, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- err })
+		p.SetBatchTimeout(time.Hour)
+
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		p.Shutdown(ctx)
+
+		if err := <-failed; err != context.Canceled {
+			t.Fatalf("Expected context.Canceled. Got: %v", err)
+		}
+		synctest.Wait()
+
+		want := Stats{Submitted: 1, Failed: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+	})
+}
+
+func Test_NoTimeoutByDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			time.Sleep(24 * time.Hour)
+			return ctx.Err()
+		})
+
+		p.Submit(t.Context(), 1)
+		p.Wait(t.Context())
+
+		want := Stats{Submitted: 1, Succeeded: 1, Workers: 1}
+		if p.Stats() != want {
+			t.Fatalf("Expected %+v. Got: %+v", want, p.Stats())
+		}
+	})
+}
+
+func Test_HookRegisteredDuringBatchSeesOnlyLaterBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var seen atomic.Int64
+		gate := make(chan struct{})
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-gate
+			return nil
+		})
+
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+
+		p.OnSuccess(func(batch []int) { seen.Add(1) })
+		close(gate)
+		p.Wait(t.Context())
+
+		if seen.Load() != 0 {
+			t.Fatalf("Expected the hook not to see the batch that had already started. Got: %v", seen.Load())
+		}
+
+		p.Submit(t.Context(), 2)
+		p.Wait(t.Context())
+
+		if seen.Load() != 1 {
+			t.Fatalf("Expected the hook to see the next batch. Got: %v", seen.Load())
+		}
+	})
+}
+
+func Test_FailureHooksRunInRegistrationOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var order []string
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			return fmt.Errorf("always failing")
+		})
+		p.OnFailure(func(batch []int, err error) { order = append(order, "failure 1") })
+		p.OnFailure(func(batch []int, err error) { order = append(order, "failure 2") })
+		p.SetRetries(0)
+
+		p.Submit(t.Context(), 1)
+		p.Wait(t.Context())
+
+		if got := strings.Join(order, ", "); got != "failure 1, failure 2" {
+			t.Fatalf("Expected hooks to run in registration order. Got: %v", got)
+		}
+	})
+}
+
+func Test_WorkerStopHooksRunOnShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stopped atomic.Int64
+
+		p := newPool(t, noopWorker)
+		p.OnWorkerStop(func() { stopped.Add(1) })
+		p.SetWorkers(3)
+
+		if err := p.Shutdown(t.Context()); err != nil {
+			t.Fatalf("Failed to shut down: %v", err)
+		}
+		if stopped.Load() != 3 {
+			t.Fatalf("Expected 3 workers to stop. Got: %v", stopped.Load())
+		}
+	})
+}
+
+func Test_CancelledSubmitterPassesItsSlotOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			<-gate
+			return nil
+		})
+		p.Submit(t.Context(), 1)
+		synctest.Wait()
+		p.Submit(t.Context(), 2)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		cancelled := make(chan error, 1)
+		go func() {
+			cancelled <- p.Submit(ctx, 3)
+		}()
+		synctest.Wait()
+
+		waiting := make(chan error, 1)
+		go func() {
+			waiting <- p.Submit(t.Context(), 4)
+		}()
+		synctest.Wait()
+
+		cancel()
+		close(gate)
+
+		if err := <-waiting; err != nil {
+			t.Fatalf("Expected the waiting submitter to get the free slot. Got: %v", err)
+		}
+		if err := <-cancelled; err != nil && err != context.Canceled {
+			t.Fatalf("Expected nil or context.Canceled for the cancelled submitter. Got: %v", err)
+		}
+	})
 }

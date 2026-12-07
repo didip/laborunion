@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -214,4 +216,106 @@ func Test_ClosedBoundPoolIsReported(t *testing.T) {
 	if len(second) != 1 || second[0] != ErrClosed {
 		t.Fatalf("Expected the second error hook to receive ErrClosed. Got: %v", second)
 	}
+}
+
+func Test_FirstFailingValidateHookWins(t *testing.T) {
+	secondRan := false
+
+	l := NewLive(1)
+	l.OnValidate(func(next int) error { return fmt.Errorf("first") })
+	l.OnValidate(func(next int) error { secondRan = true; return fmt.Errorf("second") })
+
+	if err := l.Set(2); err == nil || err.Error() != "first" {
+		t.Fatalf("Expected the error of the first validate hook. Got: %v", err)
+	}
+	if secondRan {
+		t.Fatalf("Expected later validate hooks not to run")
+	}
+	if l.Get() != 1 {
+		t.Fatalf("Expected the config to stay 1. Got: %v", l.Get())
+	}
+}
+
+func Test_ConcurrentSetAndGet(t *testing.T) {
+	var changes atomic.Int64
+
+	l := NewLive(0)
+	l.OnChange(func(old, next int) { changes.Add(1) })
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 100 {
+				l.Set(i)
+			}
+		})
+		wg.Go(func() {
+			for range 100 {
+				l.Get()
+			}
+		})
+	}
+	wg.Wait()
+
+	if changes.Load() != 800 {
+		t.Fatalf("Expected 800 changes to be announced. Got: %v", changes.Load())
+	}
+}
+
+func Test_BindClosedPool(t *testing.T) {
+	p := newPool(t, noopWorker)
+	p.Shutdown(t.Context())
+
+	l := NewLive(testConfig{Workers: 1, BatchSize: 1})
+
+	if err := Bind(l, p, testSettings); err != ErrClosed {
+		t.Fatalf("Expected ErrClosed when binding a closed pool. Got: %v", err)
+	}
+}
+
+func Test_TwoWatchesOnOneLive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var first, second atomic.Int64
+		first.Store(1)
+		second.Store(1)
+
+		fetchFrom := func(content *atomic.Int64) func(context.Context) ([]byte, error) {
+			return func(context.Context) ([]byte, error) {
+				return []byte(strconv.FormatInt(content.Load(), 10)), nil
+			}
+		}
+		decode := func(raw []byte) (int, error) { return strconv.Atoi(string(raw)) }
+
+		firstTrigger := make(chan struct{})
+		secondTrigger := make(chan struct{})
+
+		firstSource, _ := NewChannelSource(fetchFrom(&first), decode, firstTrigger)
+		secondSource, _ := NewChannelSource(fetchFrom(&second), decode, secondTrigger)
+
+		l := NewLive(0)
+
+		go l.Watch(t.Context(), firstSource)
+		go l.Watch(t.Context(), secondSource)
+		synctest.Wait()
+
+		if l.Get() != 1 {
+			t.Fatalf("Expected the config from the first fetches. Got: %v", l.Get())
+		}
+
+		first.Store(5)
+		firstTrigger <- struct{}{}
+		synctest.Wait()
+
+		if l.Get() != 5 {
+			t.Fatalf("Expected the config from the first source. Got: %v", l.Get())
+		}
+
+		second.Store(7)
+		secondTrigger <- struct{}{}
+		synctest.Wait()
+
+		if l.Get() != 7 {
+			t.Fatalf("Expected the config from the second source. Got: %v", l.Get())
+		}
+	})
 }

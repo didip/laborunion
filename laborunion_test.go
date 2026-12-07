@@ -64,6 +64,39 @@ func Test_DefaultSettingsAreValid(t *testing.T) {
 	}
 }
 
+func Test_BackoffBoundDoublesUpToMax(t *testing.T) {
+	s := DefaultSettings()
+	s.RetryBackoff = 10 * time.Millisecond
+	s.RetryBackoffMax = 50 * time.Millisecond
+
+	want := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond, 40 * time.Millisecond}
+	for attempt, bound := range want {
+		if got := backoffBound(s, attempt); got != bound {
+			t.Errorf("Expected a bound of %v before retry %v. Got: %v", bound, attempt+1, got)
+		}
+	}
+
+	s.RetryBackoffMax = 0
+	if got := backoffBound(s, 5); got != 10*time.Millisecond {
+		t.Errorf("Expected the bound to stay at 10ms without a max. Got: %v", got)
+	}
+}
+
+func Test_PermanentKeepsTheError(t *testing.T) {
+	cause := errors.New("bad input")
+	err := Permanent(cause)
+
+	if !errors.Is(err, ErrPermanent) || !errors.Is(err, cause) {
+		t.Errorf("Expected the error to match both ErrPermanent and its cause")
+	}
+	if err.Error() != "bad input" {
+		t.Errorf("Expected the message to stay bad input. Got: %v", err.Error())
+	}
+	if Permanent(nil) != nil {
+		t.Errorf("Expected Permanent(nil) to be nil")
+	}
+}
+
 func Test_SettingsValidate(t *testing.T) {
 	invalid := map[string]func(*Settings){
 		"negative workers":       func(s *Settings) { s.Workers = -1 },
@@ -72,6 +105,7 @@ func Test_SettingsValidate(t *testing.T) {
 		"negative batch linger":  func(s *Settings) { s.BatchLinger = -time.Second },
 		"negative retries":       func(s *Settings) { s.Retries = -1 },
 		"negative retry backoff": func(s *Settings) { s.RetryBackoff = -time.Second },
+		"negative backoff max":   func(s *Settings) { s.RetryBackoffMax = -time.Second },
 	}
 
 	for name, change := range invalid {
@@ -88,8 +122,9 @@ func Test_SettingsValidate(t *testing.T) {
 	zeroes.BatchLinger = 0
 	zeroes.Retries = 0
 	zeroes.RetryBackoff = 0
+	zeroes.RetryBackoffMax = 0
 
 	if err := zeroes.Validate(); err != nil {
-		t.Errorf("Expected zero workers, linger, retries and backoff to be valid. Got: %v", err)
+		t.Errorf("Expected zero workers, linger, retries and backoffs to be valid. Got: %v", err)
 	}
 }

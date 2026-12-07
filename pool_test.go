@@ -384,18 +384,19 @@ func Test_InvalidArgumentsAreRejected(t *testing.T) {
 		before := p.Settings()
 
 		results := map[string]error{
-			"SetWorkers(-1)":      p.SetWorkers(-1),
-			"SetQueueSize(0)":     p.SetQueueSize(0),
-			"SetBatchSize(0)":     p.SetBatchSize(0),
-			"SetBatchLinger(-1s)": p.SetBatchLinger(-time.Second),
-			"SetRetries(-1)":      p.SetRetries(-1),
-			"SetRetryBackoff(-1)": p.SetRetryBackoff(-time.Second),
-			"SetWorker(nil)":      p.SetWorker(nil),
-			"OnBatch(nil)":        p.OnBatch(nil),
-			"OnSuccess(nil)":      p.OnSuccess(nil),
-			"OnFailure(nil)":      p.OnFailure(nil),
-			"OnWorkerStart(nil)":  p.OnWorkerStart(nil),
-			"OnWorkerStop(nil)":   p.OnWorkerStop(nil),
+			"SetWorkers(-1)":         p.SetWorkers(-1),
+			"SetQueueSize(0)":        p.SetQueueSize(0),
+			"SetBatchSize(0)":        p.SetBatchSize(0),
+			"SetBatchLinger(-1s)":    p.SetBatchLinger(-time.Second),
+			"SetRetries(-1)":         p.SetRetries(-1),
+			"SetRetryBackoff(-1)":    p.SetRetryBackoff(-time.Second),
+			"SetRetryBackoffMax(-1)": p.SetRetryBackoffMax(-time.Second),
+			"SetWorker(nil)":         p.SetWorker(nil),
+			"OnBatch(nil)":           p.OnBatch(nil),
+			"OnSuccess(nil)":         p.OnSuccess(nil),
+			"OnFailure(nil)":         p.OnFailure(nil),
+			"OnWorkerStart(nil)":     p.OnWorkerStart(nil),
+			"OnWorkerStop(nil)":      p.OnWorkerStop(nil),
 		}
 
 		for call, err := range results {
@@ -415,12 +416,13 @@ func Test_ApplyReplacesAllSettings(t *testing.T) {
 		p := newPool(t, noopWorker)
 
 		want := Settings{
-			Workers:      3,
-			QueueSize:    40,
-			BatchSize:    7,
-			BatchLinger:  time.Second,
-			Retries:      9,
-			RetryBackoff: time.Minute,
+			Workers:         3,
+			QueueSize:       40,
+			BatchSize:       7,
+			BatchLinger:     time.Second,
+			Retries:         9,
+			RetryBackoff:    time.Minute,
+			RetryBackoffMax: time.Hour,
 		}
 
 		if err := p.Apply(want); err != nil {
@@ -460,15 +462,17 @@ func Test_SettersMatchApply(t *testing.T) {
 		bySetters.SetBatchLinger(time.Second)
 		bySetters.SetRetries(9)
 		bySetters.SetRetryBackoff(time.Minute)
+		bySetters.SetRetryBackoffMax(time.Hour)
 
 		byApply := newPool(t, noopWorker)
 		byApply.Apply(Settings{
-			Workers:      3,
-			QueueSize:    40,
-			BatchSize:    7,
-			BatchLinger:  time.Second,
-			Retries:      9,
-			RetryBackoff: time.Minute,
+			Workers:         3,
+			QueueSize:       40,
+			BatchSize:       7,
+			BatchLinger:     time.Second,
+			Retries:         9,
+			RetryBackoff:    time.Minute,
+			RetryBackoffMax: time.Hour,
 		})
 
 		if bySetters.Settings() != byApply.Settings() {
@@ -560,6 +564,51 @@ func Test_RetriesAreAdditionalAttempts(t *testing.T) {
 
 		if calls.Load() != 3 {
 			t.Fatalf("Expected 1 attempt + 2 retries = 3 calls. Got: %v", calls.Load())
+		}
+	})
+}
+
+func Test_PermanentErrorIsNotRetried(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		failed := make(chan error, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			calls.Add(1)
+			return Permanent(fmt.Errorf("bad input"))
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- err })
+		p.SetRetries(5)
+
+		p.Submit(t.Context(), 1)
+
+		if err := <-failed; !errors.Is(err, ErrPermanent) {
+			t.Fatalf("Expected a permanent error. Got: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("Expected 1 call without retries. Got: %v", calls.Load())
+		}
+	})
+}
+
+func Test_RetryBackoffIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := make(chan struct{}, 1)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			return fmt.Errorf("always failing")
+		})
+		p.OnFailure(func(batch []int, err error) { failed <- struct{}{} })
+		p.SetRetries(4)
+		p.SetRetryBackoff(10 * time.Millisecond)
+		p.SetRetryBackoffMax(20 * time.Millisecond)
+
+		start := time.Now()
+		p.Submit(t.Context(), 1)
+		<-failed
+
+		if elapsed := time.Since(start); elapsed > 70*time.Millisecond {
+			t.Fatalf("Expected 4 retries to sleep at most 10+20+20+20ms. Got: %v", elapsed)
 		}
 	})
 }
@@ -692,21 +741,22 @@ func Test_ClosedPoolRejectsEveryChange(t *testing.T) {
 		}
 
 		results := map[string]error{
-			"Submit":          p.Submit(t.Context(), 2),
-			"TrySubmit":       p.TrySubmit(3),
-			"Apply":           p.Apply(DefaultSettings()),
-			"SetWorkers":      p.SetWorkers(1),
-			"SetQueueSize":    p.SetQueueSize(1),
-			"SetBatchSize":    p.SetBatchSize(1),
-			"SetBatchLinger":  p.SetBatchLinger(0),
-			"SetRetries":      p.SetRetries(0),
-			"SetRetryBackoff": p.SetRetryBackoff(0),
-			"SetWorker":       p.SetWorker(noopWorker),
-			"OnBatch":         p.OnBatch(func([]int) {}),
-			"OnSuccess":       p.OnSuccess(func([]int) {}),
-			"OnFailure":       p.OnFailure(func([]int, error) {}),
-			"OnWorkerStart":   p.OnWorkerStart(func() {}),
-			"OnWorkerStop":    p.OnWorkerStop(func() {}),
+			"Submit":             p.Submit(t.Context(), 2),
+			"TrySubmit":          p.TrySubmit(3),
+			"Apply":              p.Apply(DefaultSettings()),
+			"SetWorkers":         p.SetWorkers(1),
+			"SetQueueSize":       p.SetQueueSize(1),
+			"SetBatchSize":       p.SetBatchSize(1),
+			"SetBatchLinger":     p.SetBatchLinger(0),
+			"SetRetries":         p.SetRetries(0),
+			"SetRetryBackoff":    p.SetRetryBackoff(0),
+			"SetRetryBackoffMax": p.SetRetryBackoffMax(0),
+			"SetWorker":          p.SetWorker(noopWorker),
+			"OnBatch":            p.OnBatch(func([]int) {}),
+			"OnSuccess":          p.OnSuccess(func([]int) {}),
+			"OnFailure":          p.OnFailure(func([]int, error) {}),
+			"OnWorkerStart":      p.OnWorkerStart(func() {}),
+			"OnWorkerStop":       p.OnWorkerStop(func() {}),
 		}
 
 		for call, err := range results {

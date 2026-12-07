@@ -2,6 +2,7 @@ package laborunion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime/debug"
@@ -235,10 +236,16 @@ func (p *Pool[T]) SetRetries(n int) error {
 	return p.update(func(s *Settings) { s.Retries = n })
 }
 
-// SetRetryBackoff sets the upper bound of the randomized sleep between attempts.
-// Zero means no sleep.
+// SetRetryBackoff sets the upper bound of the randomized sleep before the
+// first retry. Zero means no sleep.
 func (p *Pool[T]) SetRetryBackoff(d time.Duration) error {
 	return p.update(func(s *Settings) { s.RetryBackoff = d })
+}
+
+// SetRetryBackoffMax sets how far the upper bound of the sleep may grow as it
+// doubles with every further retry. Zero means the bound does not grow.
+func (p *Pool[T]) SetRetryBackoffMax(d time.Duration) error {
+	return p.update(func(s *Settings) { s.RetryBackoffMax = d })
 }
 
 // SetWorker replaces the worker function. A batch that already started keeps
@@ -567,12 +574,12 @@ func (p *Pool[T]) process(j *job[T]) {
 
 	err := p.attempt(j)
 
-	for attempt := 0; err != nil; attempt++ {
+	for attempt := 0; err != nil && !errors.Is(err, ErrPermanent); attempt++ {
 		p.mu.Lock()
-		retries, backoff := p.settings.Retries, p.settings.RetryBackoff
+		s := p.settings
 		p.mu.Unlock()
 
-		if attempt >= retries || !p.sleep(backoff) {
+		if attempt >= s.Retries || !p.sleep(backoffBound(s, attempt)) {
 			break
 		}
 
@@ -602,6 +609,19 @@ func (p *Pool[T]) attempt(j *job[T]) (err error) {
 	}()
 
 	return j.worker(p.ctx, j.batch)
+}
+
+func backoffBound(s Settings, attempt int) time.Duration {
+	bound := s.RetryBackoff
+
+	for range attempt {
+		if bound <= 0 || bound > s.RetryBackoffMax/2 {
+			break
+		}
+		bound *= 2
+	}
+
+	return bound
 }
 
 func (p *Pool[T]) sleep(max time.Duration) bool {

@@ -27,6 +27,9 @@ var (
 	// ErrAborted is reported for tasks that were still queued when Shutdown gave up on them.
 	ErrAborted = errors.New("laborunion: aborted by shutdown")
 
+	// ErrPermanent marks an error made with Permanent.
+	ErrPermanent = errors.New("laborunion: permanent failure")
+
 	// ErrInvalid is wrapped by the error returned for an argument outside its valid range.
 	ErrInvalid = errors.New("laborunion: invalid value")
 )
@@ -39,6 +42,33 @@ type PanicError struct {
 
 func (e *PanicError) Error() string {
 	return fmt.Sprintf("laborunion: worker panicked: %v", e.Value)
+}
+
+// Permanent marks an error as not worth retrying. A worker function that
+// returns it fails at once, whatever the Retries setting. The returned error
+// keeps the message of err and matches both err and ErrPermanent with errors.Is.
+// Permanent(nil) is nil.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
+type permanentError struct {
+	err error
+}
+
+func (e *permanentError) Error() string {
+	return e.err.Error()
+}
+
+func (e *permanentError) Unwrap() error {
+	return e.err
+}
+
+func (e *permanentError) Is(target error) bool {
+	return target == ErrPermanent
 }
 
 // Stats is a snapshot of what a pool has done and is doing.
@@ -92,20 +122,26 @@ type Settings struct {
 	// Retries is how many additional attempts a failed batch gets.
 	Retries int
 
-	// RetryBackoff is the upper bound of the randomized sleep between attempts.
-	// Zero means no sleep.
+	// RetryBackoff is the upper bound of the randomized sleep before the first
+	// retry. Zero means no sleep.
 	RetryBackoff time.Duration
+
+	// RetryBackoffMax is how far the upper bound may grow: it doubles with every
+	// further retry for as long as it stays within RetryBackoffMax.
+	// Zero means the bound does not grow.
+	RetryBackoffMax time.Duration
 }
 
 // DefaultSettings returns the settings a new pool runs with.
 func DefaultSettings() Settings {
 	return Settings{
-		Workers:      1,
-		QueueSize:    1,
-		BatchSize:    1,
-		BatchLinger:  100 * time.Millisecond,
-		Retries:      3,
-		RetryBackoff: 5 * time.Millisecond,
+		Workers:         1,
+		QueueSize:       1,
+		BatchSize:       1,
+		BatchLinger:     100 * time.Millisecond,
+		Retries:         3,
+		RetryBackoff:    5 * time.Millisecond,
+		RetryBackoffMax: time.Second,
 	}
 }
 
@@ -128,6 +164,9 @@ func (s Settings) Validate() error {
 	}
 	if s.RetryBackoff < 0 {
 		return fmt.Errorf("%w: retry backoff must not be negative, got %v", ErrInvalid, s.RetryBackoff)
+	}
+	if s.RetryBackoffMax < 0 {
+		return fmt.Errorf("%w: retry backoff max must not be negative, got %v", ErrInvalid, s.RetryBackoffMax)
 	}
 	return nil
 }

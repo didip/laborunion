@@ -207,6 +207,7 @@ func ExamplePool_Apply() {
 	settings.BatchLinger = 50 * time.Millisecond
 	settings.Retries = 5
 	settings.RetryBackoff = 20 * time.Millisecond
+	settings.RetryBackoffMax = time.Second
 
 	fmt.Println(pool.Apply(settings))
 
@@ -313,6 +314,30 @@ func ExamplePool_SetRetries() {
 	// attempt 2
 	// attempt 3
 	// succeeded: [a]
+}
+
+func ExamplePermanent() {
+	attempts := 0
+
+	pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
+		attempts++
+		return laborunion.Permanent(errors.New("malformed task"))
+	})
+	pool.OnFailure(func(tasks []string, err error) {
+		fmt.Println("failed:", tasks, err)
+		fmt.Println("permanent:", errors.Is(err, laborunion.ErrPermanent))
+	})
+	pool.SetRetries(5)
+
+	pool.Submit(context.Background(), "a")
+	pool.Shutdown(context.Background())
+
+	fmt.Println("attempts:", attempts)
+
+	// Output:
+	// failed: [a] malformed task
+	// permanent: true
+	// attempts: 1
 }
 
 func ExamplePool_OnFailure() {

@@ -613,6 +613,104 @@ func Test_RetryBackoffIsBounded(t *testing.T) {
 	})
 }
 
+func Test_TaskErrorsSplitTheBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []string
+
+		p := newIdlePool(t, func(ctx context.Context, batch []int) error {
+			events = append(events, fmt.Sprint("worker ", batch))
+
+			failed := TaskErrors{}
+			for i, task := range batch {
+				if task == 1 && len(batch) == 5 {
+					failed[i] = fmt.Errorf("try again")
+				}
+				if task == 3 {
+					failed[i] = Permanent(fmt.Errorf("bad input"))
+				}
+			}
+			return failed
+		})
+		p.OnSuccess(func(batch []int) { events = append(events, fmt.Sprint("success ", batch)) })
+		p.OnFailure(func(batch []int, err error) { events = append(events, fmt.Sprint("failure ", batch, " ", err)) })
+		p.SetQueueSize(5)
+		p.SetBatchSize(5)
+		p.SetRetryBackoff(0)
+
+		for i := range 5 {
+			p.Submit(t.Context(), i)
+		}
+		p.SetWorkers(1)
+		p.Wait(t.Context())
+
+		want := "worker [0 1 2 3 4], success [0 2 4], failure [3] bad input, worker [1], success [1]"
+		if got := strings.Join(events, ", "); got != want {
+			t.Fatalf("Expected: %v. Got: %v", want, got)
+		}
+
+		stats := p.Stats()
+		if stats.Succeeded != 4 || stats.Failed != 1 || stats.Retries != 1 {
+			t.Fatalf("Expected 4 succeeded, 1 failed, 1 retry. Got: %+v", stats)
+		}
+	})
+}
+
+func Test_TaskErrorsFailEachTaskWithItsOwnError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events []string
+
+		p := newIdlePool(t, func(ctx context.Context, batch []int) error {
+			failed := TaskErrors{}
+			for i, task := range batch {
+				failed[i] = fmt.Errorf("task %v is broken", task)
+			}
+			return failed
+		})
+		p.OnFailure(func(batch []int, err error) { events = append(events, fmt.Sprint(batch, " ", err)) })
+		p.SetQueueSize(2)
+		p.SetBatchSize(2)
+		p.SetRetries(1)
+		p.SetRetryBackoff(0)
+
+		p.Submit(t.Context(), 7)
+		p.Submit(t.Context(), 8)
+		p.SetWorkers(1)
+		p.Wait(t.Context())
+
+		want := "[7] task 7 is broken, [8] task 8 is broken"
+		if got := strings.Join(events, ", "); got != want {
+			t.Fatalf("Expected: %v. Got: %v", want, got)
+		}
+	})
+}
+
+func Test_InvalidTaskErrorsFailTheBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		results := make(map[int]error)
+
+		p := newPool(t, func(ctx context.Context, batch []int) error {
+			if batch[0] == 1 {
+				return TaskErrors{5: fmt.Errorf("outside the batch")}
+			}
+			return TaskErrors{0: nil}
+		})
+		p.OnFailure(func(batch []int, err error) { results[batch[0]] = err })
+
+		p.Submit(t.Context(), 1)
+		p.Submit(t.Context(), 2)
+		p.Wait(t.Context())
+
+		for task, err := range results {
+			if !errors.Is(err, ErrInvalid) {
+				t.Errorf("Expected ErrInvalid for task %v. Got: %v", task, err)
+			}
+		}
+		if len(results) != 2 || p.Stats().Retries != 0 {
+			t.Fatalf("Expected both tasks to fail without retries. Got: %v, %+v", results, p.Stats())
+		}
+	})
+}
+
 func Test_NoSleepAfterFinalAttempt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failed := make(chan struct{}, 1)

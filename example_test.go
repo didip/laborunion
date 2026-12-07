@@ -340,6 +340,38 @@ func ExamplePermanent() {
 	// attempts: 1
 }
 
+func ExampleTaskErrors() {
+	pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
+		failed := laborunion.TaskErrors{}
+		for i, task := range tasks {
+			if task == "bad" {
+				failed[i] = laborunion.Permanent(errors.New("cannot process"))
+			}
+		}
+		return failed
+	})
+	pool.OnSuccess(func(tasks []string) {
+		fmt.Println("succeeded:", tasks)
+	})
+	pool.OnFailure(func(tasks []string, err error) {
+		fmt.Println("failed:", tasks, err)
+	})
+	pool.SetWorkers(0)
+	pool.SetQueueSize(3)
+	pool.SetBatchSize(3)
+
+	pool.Submit(context.Background(), "a")
+	pool.Submit(context.Background(), "bad")
+	pool.Submit(context.Background(), "c")
+
+	pool.SetWorkers(1)
+	pool.Shutdown(context.Background())
+
+	// Output:
+	// succeeded: [a c]
+	// failed: [bad] cannot process
+}
+
 func ExamplePool_OnFailure() {
 	pool, _ := laborunion.New(func(ctx context.Context, tasks []string) error {
 		if tasks[0] == "bad" {

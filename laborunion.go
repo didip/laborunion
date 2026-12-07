@@ -71,6 +71,36 @@ func (e *permanentError) Is(target error) bool {
 	return target == ErrPermanent
 }
 
+// TaskErrors is returned by a worker function to report that only some tasks
+// of its batch failed. It maps the index of a task, in the batch the worker
+// function was called with, to that task's error.
+//
+// Tasks that are not listed succeeded. Listed tasks are retried as a smaller
+// batch, except those whose error was made with Permanent. A listed task
+// reaches the failure hooks on its own, with its own error. An empty
+// TaskErrors means no task failed.
+//
+// The pool recognizes TaskErrors only when it is returned as is, not wrapped.
+// An index outside the batch or a nil error fails the whole batch with an
+// error that wraps ErrInvalid.
+type TaskErrors map[int]error
+
+func (e TaskErrors) Error() string {
+	return fmt.Sprintf("laborunion: %d tasks failed", len(e))
+}
+
+func (e TaskErrors) check(size int) error {
+	for i, err := range e {
+		if i < 0 || i >= size {
+			return fmt.Errorf("%w: task errors name index %d, outside the batch of %d", ErrInvalid, i, size)
+		}
+		if err == nil {
+			return fmt.Errorf("%w: task errors hold a nil error at index %d", ErrInvalid, i)
+		}
+	}
+	return nil
+}
+
 // Stats is a snapshot of what a pool has done and is doing.
 //
 // Once a pool is idle, Submitted equals Succeeded plus Failed. At any moment,

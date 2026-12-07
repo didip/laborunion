@@ -572,35 +572,29 @@ func (p *Pool[T]) process(j *job[T]) {
 		f(j.batch)
 	}
 
-	err := p.attempt(j)
+	pending := j.batch
 
-	for attempt := 0; err != nil && !errors.Is(err, ErrPermanent); attempt++ {
+	for attempt := 0; ; attempt++ {
+		retry, errs := j.settle(pending, p.attempt(j, pending))
+		if len(retry) == 0 {
+			return
+		}
+
 		p.mu.Lock()
 		s := p.settings
 		p.mu.Unlock()
 
 		if attempt >= s.Retries || !p.sleep(backoffBound(s, attempt)) {
-			break
+			j.fail(retry, errs)
+			return
 		}
 
 		j.retries++
-		err = p.attempt(j)
-	}
-
-	if err != nil {
-		j.failed = len(j.batch)
-		for _, f := range j.onFailure {
-			f(j.batch, err)
-		}
-	} else {
-		j.succeeded = len(j.batch)
-		for _, f := range j.onSuccess {
-			f(j.batch)
-		}
+		pending = retry
 	}
 }
 
-func (p *Pool[T]) attempt(j *job[T]) (err error) {
+func (p *Pool[T]) attempt(j *job[T], batch []T) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			j.panics++
@@ -608,7 +602,84 @@ func (p *Pool[T]) attempt(j *job[T]) (err error) {
 		}
 	}()
 
-	return j.worker(p.ctx, j.batch)
+	return j.worker(p.ctx, batch)
+}
+
+func (j *job[T]) settle(pending []T, err error) ([]T, []error) {
+	if err == nil {
+		j.succeed(pending)
+		return nil, nil
+	}
+
+	taskErrs, ok := err.(TaskErrors)
+	if !ok {
+		if errors.Is(err, ErrPermanent) {
+			j.fail(pending, []error{err})
+			return nil, nil
+		}
+		return pending, []error{err}
+	}
+
+	if len(taskErrs) == 0 {
+		j.succeed(pending)
+		return nil, nil
+	}
+	if err := taskErrs.check(len(pending)); err != nil {
+		j.fail(pending, []error{err})
+		return nil, nil
+	}
+
+	var done, retry, lost []T
+	var retryErrs, lostErrs []error
+
+	for i, task := range pending {
+		taskErr, failed := taskErrs[i]
+
+		switch {
+		case !failed:
+			done = append(done, task)
+		case errors.Is(taskErr, ErrPermanent):
+			lost = append(lost, task)
+			lostErrs = append(lostErrs, taskErr)
+		default:
+			retry = append(retry, task)
+			retryErrs = append(retryErrs, taskErr)
+		}
+	}
+
+	if len(done) > 0 {
+		j.succeed(done)
+	}
+	if len(lost) > 0 {
+		j.fail(lost, lostErrs)
+	}
+
+	return retry, retryErrs
+}
+
+func (j *job[T]) succeed(tasks []T) {
+	j.succeeded += len(tasks)
+
+	for _, f := range j.onSuccess {
+		f(tasks)
+	}
+}
+
+func (j *job[T]) fail(tasks []T, errs []error) {
+	j.failed += len(tasks)
+
+	if len(errs) == 1 {
+		for _, f := range j.onFailure {
+			f(tasks, errs[0])
+		}
+		return
+	}
+
+	for i := range tasks {
+		for _, f := range j.onFailure {
+			f(tasks[i:i+1:i+1], errs[i])
+		}
+	}
 }
 
 func backoffBound(s Settings, attempt int) time.Duration {
